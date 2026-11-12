@@ -2,8 +2,10 @@
  * dsh-token-stats-xg：跨会话模型 Token 用量监听与统计插件。
  *
  * 数据源：会话日志（durable log）中的 provider 上报 usage ——
- *   - assistant/chunk(usage)：流式 usage 样本（请求失败也能保留）
- *   - assistant/message(usage)：该步骤最终 usage（替换同步骤 chunk 样本）
+ *   - assistant/message(usage)：该步骤的权威 usage；缺失时回退其内嵌压缩流
+ *     （data.stream）里的 usage 记录（中断的尝试常只有流内记录）
+ *   - 仅历史路径：assistant/chunk(usage) 是 v0/v1 时代事件，v1→v2 迁移会把它嵌进
+ *     assistant/message；只有 worker 的 v0 宽容回灌（直读旧 JSONL 行）会喂进来
  *
  * 监听面（全局 ctx 注册，收到所有会话，含子代理会话）：
  *   - session/created：会话公告时把该会话**自身产生**的内存日志批量折叠
@@ -234,6 +236,12 @@ export interface Config {
   deepseekProvider?: string
   /** 按电费估算的本地 provider 名列表，默认 ['llama-local', 'sglang-local', 'vllm-local', 'ollama'] */
   localProviders?: string[]
+  /**
+   * 本地 provider 名后缀（默认 '-local'）：provider 以该后缀结尾即按本地电费
+   * 口径计费，与 localProviders 取并集——新增本地引擎（如 strata-local）无需
+   * 改配置。null = 关闭后缀识别，只认 localProviders。
+   */
+  localProviderSuffix?: string | null
   /** DeepSeek 单价覆盖（元/百万 tokens，官网空闲时段价）；合并进内置价目表 */
   deepseekPrices?: Record<string, DeepseekModelPrice>
   /**
@@ -269,6 +277,9 @@ export function apply(ctx: Context, config: Config): void {
   const costPlan: CostPlan = {
     deepseekProvider: config.deepseekProvider ?? defaults.deepseekProvider,
     localProviders: config.localProviders ?? defaults.localProviders,
+    localProviderSuffix: config.localProviderSuffix === undefined
+      ? defaults.localProviderSuffix
+      : config.localProviderSuffix,
     deepseekPrices: { ...defaults.deepseekPrices, ...config.deepseekPrices },
     localToRemoteModel: { ...defaults.localToRemoteModel, ...config.localToRemoteModel },
     localFallbackRemoteModel: config.localFallbackRemoteModel === undefined
@@ -742,6 +753,6 @@ export function apply(ctx: Context, config: Config): void {
     + ` finalizeOnStop=${config.finalizeOnStop !== false}`
     + ` materializeMax=${materializeMaxBytes === 0 ? 'off' : `${materializeMaxBytes} bytes`}`
     + ` api=${API_PREFIX}/report`
-    + ` cost(deepseek=${costPlan.deepseekProvider}, local=[${costPlan.localProviders.join(',')}], kwh=${costPlan.localPricePerKwh}, w=${costPlan.localPowerWatts}, decodeTps=${costPlan.localDecodeTps}, prefillTps=${costPlan.localPrefillTps})`,
+    + ` cost(deepseek=${costPlan.deepseekProvider}, local=[${costPlan.localProviders.join(',')}], localSuffix=${costPlan.localProviderSuffix ?? 'off'}, kwh=${costPlan.localPricePerKwh}, w=${costPlan.localPowerWatts}, decodeTps=${costPlan.localDecodeTps}, prefillTps=${costPlan.localPrefillTps})`,
   )
 }

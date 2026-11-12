@@ -14,10 +14,11 @@ usage comes from provider reports in session logs (durable log, source of truth)
 
 | Event | Field | Role |
 |------|------|------|
-| `assistant/chunk` | `data.chunk = { type:'usage', usage }` | Streaming sample (retained even if the request fails) |
-| `assistant/message` | `data.usage` | Final sample for that step (replaces the chunk sample of the same step) |
+| `assistant/message` | `data.usage` | Authoritative sample for that step |
+| `assistant/message` | the `{ type:'chunk', chunk:{ type:'usage', usage } }` entry inside `data.stream` | Fallback sample: when the event carries no usage, the usage record inside the embedded stream is used (interrupted attempts often only have the in-stream record) |
+| `assistant/chunk` (legacy v0 backfill only) | `data.chunk = { type:'usage', usage }` | A v0/v1-era event; the v1→v2 migration edge consumes it and embeds the usage into `assistant/message`. Neither live sessions nor migrated logs emit it — it is only visible when the out-of-process worker reads raw legacy JSONL rows |
 
-Deduplication semantics align with the `tokenUsage` projection of DSH's built-in token-meter: a single last slot; duplicate samples for the same `(turn, step)` are **replaced** rather than accumulated (subtract old, add new); a sample for a new step counts as one request. On top of this it attributes by day (local date key) and by model (`provider/model`; message uses `message.source`, chunk uses the route recorded by the most recent `request/context` / `request/header` log).
+Deduplication semantics align with the `tokenUsage` projection of DSH's built-in token-meter: a single last slot; duplicate samples for the same `(turn, step)` are **replaced** rather than accumulated (subtract old, add new); a sample for a new step counts as one request. On top of this it attributes by day (local date key) and by model (`provider/model`; the message's `message.source`, falling back to the route recorded by the most recent `request/context` / `request/header` log when absent).
 
 Usage buckets: `inputTokens` (uncached input), `outputTokens` (includes reasoning), `cacheReadTokens`, `cacheWriteTokens`, `reasoningTokens` (already contained within output; listed separately for analysis purposes). `totalTokens = inputTokens + cacheReadTokens + cacheWriteTokens + outputTokens` (reasoning is not double-counted).
 
@@ -71,9 +72,9 @@ Implementation note: the `tools` / `webServer` services are declared as inject h
 
 On top of usage statistics, cost estimation is applied and priced by route (`provider/model`):
 
-- **DeepSeek official** (default provider `deepseek-official`): estimated at the official "Models & Pricing" page **off-peak** prices (2026-08 version, CNY per million tokens) — the low-peak price is half the peak price, an "underestimates at low-peak" convention (actual peak-hour calls can cost up to 2x the estimate). Strictly distinguishes cache hit/miss: `cacheReadTokens` uses the hit price, `inputTokens` and `cacheWriteTokens` (cache writes are not separately billed by the official page, so they fall into the miss convention) use the miss price, and output uses the output price. Built-in price table: deepseek-v4-flash / -vision-exp input 1.5 (hit 0.05) / output 4.5; deepseek-v4-pro input 4.5 (hit 0.15) / output 13.5.
-- **Local models** (default provider list `['llama-local', 'sglang-local', 'vllm-local', 'ollama']`): priced by **GPU-load-derived electricity cost** — only the tokens that actually consume compute are converted to time: `output ÷ decode throughput + uncached input ÷ prefill throughput`, multiplied by power draw and electricity price; **cache read/write is not counted** (the energy of fetching an KV cache is negligible). Default parameters: full-machine power 600W, electricity price 0.6 CNY/kWh, decode 50 tok/s, prefill 1000 tok/s. **Physical upper-bound fallback**: within a limited window, local electricity cost does not exceed "window days × 24h × power × electricity price" (i.e. ~8.6 CNY/day at 600W full load); any excess is apportioned across each route/day/session, so no parameter deviation can produce a physically impossible number.
-- **Unmatched routes** (provider not in the config list, model not in the price table) have a cost of 0, and that row shows ¥0.00 in the report.
+- **DeepSeek official** (default provider `deepseek-official`): estimated at the official "Models & Pricing" page **off-peak** prices (2026-08 version, CNY per million tokens) — the low-peak price is half the peak price, an "underestimates at low-peak" convention (actual peak-hour calls can cost up to 2x the estimate). Strictly distinguishes cache hit/miss: `cacheReadTokens` uses the hit price, `inputTokens` and `cacheWriteTokens` (cache writes are not separately billed by the official page, so they fall into the miss convention) use the miss price, and output uses the output price. Built-in price table: deepseek-v4-flash / deepseek-flash (official API name) / -vision-exp input 1.5 (hit 0.05) / output 4.5; deepseek-v4-pro input 4.5 (hit 0.15) / output 13.5.
+- **Local models** (default provider list `['llama-local', 'sglang-local', 'vllm-local', 'ollama']`, **unioned** with any provider whose name ends in `-local` — e.g. `strata-local`; the suffix is configurable via `localProviderSuffix`, set `null` to honour only the explicit list): priced by **GPU-load-derived electricity cost** — only the tokens that actually consume compute are converted to time: `output ÷ decode throughput + uncached input ÷ prefill throughput`, multiplied by power draw and electricity price; **cache read/write is not counted** (the energy of fetching an KV cache is negligible). Default parameters: full-machine power 600W, electricity price 0.6 CNY/kWh, decode 50 tok/s, prefill 1000 tok/s. **Physical upper-bound fallback**: within a limited window, local electricity cost does not exceed "window days × 24h × power × electricity price" (i.e. ~8.6 CNY/day at 600W full load); any excess is apportioned across each route/day/session, so no parameter deviation can produce a physically impossible number.
+- **Unmatched routes** (provider neither in the explicit list nor ending in `-local`, or a DeepSeek route whose model is not in the price table) have a cost of 0, and that row shows ¥0.00 in the report.
 - **Equivalent remote cost & estimated savings**: for local routes, an additional hypothetical "if run remotely" cost is estimated by looking up the price table through the `localToRemoteModel` mapping (local model name → remote price-table model name). Mapping keys match by **prefix** (exact hit first, then the longest prefix), so a single `'Qwen3.8-27B': 'deepseek-v4-flash'` covers quantized variants like `Qwen3.8-27B-UD-IQ4_XS-…`; on a mapping miss the lookup falls back to **same-name** (local `llama-local/deepseek-v4-flash` is priced directly at the official `deepseek-v4-flash` price); if that also misses (quantized names are not in the table), `localFallbackRemoteModel` applies (default `deepseek-v4-flash` price, configurable or disabled with null). `remoteYuan` = actual DeepSeek cost + local equivalent remote cost (i.e. the total "if everything ran remotely"); `savedYuan` = estimated savings = `remoteYuan - totalYuan`, contributed only by local routes. **Convention note**: savings are an **opportunity cost** (local compute is a sunk cost; electricity is only the marginal cost), not cash savings; with the fallback disabled and a local model absent from the price table (and unmapped), the equivalent remote cost is 0 and savings show as negative — a signal that local deployment is more expensive than remote.
 
 For DeepSeek, estimated cost is a linear function of token count; for local it is linear in converted time, so it can be computed directly on the aggregate buckets; after window filtering, cost and usage remain strictly in sync.
@@ -115,7 +116,8 @@ The client half is a single-file bundle (`lib/client.js`, bundled by tsdown, loa
         # ---- Cost estimation (defaults are the commented values below) ----
         # deepseekProvider: 'deepseek-official'       # DeepSeek official provider name
         # localProviders: ['llama-local', 'sglang-local', 'vllm-local', 'ollama']
-        #                                              # local providers priced at electricity cost
+        #                                              # explicit local providers priced at electricity cost
+        # localProviderSuffix: '-local'                # suffix union: any *-local provider counts as local (null disables)
         # deepseekPrices: {}                         # price-table override (CNY per million tokens, off-peak)
         #                                              # e.g. { 'deepseek-v4-flash': { inputMiss: 1.5, inputHit: 0.05, output: 4.5 } }
         # localToRemoteModel: {}                     # local model name → remote price-table model name (keys match by prefix)
@@ -135,8 +137,10 @@ The client half is a single-file bundle (`lib/client.js`, bundled by tsdown, loa
 # tsc host compile → client type check → artifact verification → unit tests)
 node scripts/build.mjs
 # Optional: DSH_CHECKOUT env var to specify the DSH checkout path (default D:/deepseek-harness)
-# Deployment (delete first, then copy, to avoid stale files)
-Copy lib/ and package.json to ~/.dsh/profiles/web/node_modules/dsh-token-stats-xg/
+# Deployment: the web profile declares this plugin as a `link:` dependency
+# (migrated 2026-10-12; node_modules/dsh-token-stats-xg is a symlink into
+# this repo's plugins/dsh-token-stats-xg) — a passing build is the
+# deployment; do not copy files into node_modules/
 # Restart DSH to apply (Ctrl+C → pnpm dsh web)
 ```
 

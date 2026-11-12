@@ -26,6 +26,7 @@ import {
   foldToStored,
   foldUsageSample,
   hourlyHistogram,
+  isLocalProvider,
   loadArchiveText,
   loadState,
   mergedSessions,
@@ -44,6 +45,7 @@ import {
   titleFromEvent,
   totalTokens,
   usageEqual,
+  usageFromStream,
   zeroCost,
 } from '../lib/logic.js'
 
@@ -299,13 +301,43 @@ test('sampleFromEvent：只提取 usage 样本', () => {
   assert.deepEqual(sample.usage, U(3, 4))
 })
 
-test('sampleFromEvent：chunk 样本归属调用方传入的最近路由', () => {
+test('sampleFromEvent：历史 v0 回灌的 chunk 样本归属调用方传入的最近路由', () => {
+  // 现词表里没有 assistant/chunk（v1→v2 迁移把它嵌进 assistant/message.stream）；
+  // 只有 worker 的 v0 宽容回灌会喂进来，故保留该分支。
   const sample = sampleFromEvent(
     ev('assistant/chunk', DAY_A, { turn: 0, step: 0, chunk: { type: 'usage', usage: { inputTokens: 3, outputTokens: 4 } } }),
     { provider: 'pc', model: 'mc' },
   )
   assert.deepEqual(sample.route, { provider: 'pc', model: 'mc' })
   assert.equal(sample.source, 'chunk')
+})
+
+test('sampleFromEvent：message 缺 usage 时回退内嵌流的 usage 记录，缺 source 回退最近路由', () => {
+  const sample = sampleFromEvent(
+    ev('assistant/message', DAY_A, {
+      turn: 2, step: 3,
+      message: {},
+      stream: [
+        { type: 'text-chunks', time0: DAY_A + 100, dt: [0], texts: ['hi'] },
+        { type: 'chunk', time: DAY_A + 900, chunk: { type: 'usage', usage: { inputTokens: 12, outputTokens: 3, cacheReadTokens: 4 } } },
+      ],
+    }),
+    { provider: 'pl', model: 'ml' },
+  )
+  assert.ok(sample !== null)
+  assert.equal(sample.source, 'message')
+  assert.deepEqual(sample.usage, U(12, 3, { cacheReadTokens: 4 }))
+  assert.deepEqual(sample.route, { provider: 'pl', model: 'ml' })
+})
+
+test('usageFromStream：只认裸 chunk 记录里的 usage，打包 run 与非法输入不算', () => {
+  assert.deepEqual(
+    usageFromStream([{ type: 'chunk', time: DAY_A, chunk: { type: 'usage', usage: { inputTokens: 5, outputTokens: 2 } } }]),
+    U(5, 2),
+  )
+  assert.equal(usageFromStream([{ type: 'text-chunks', time0: DAY_A, dt: [0], texts: ['a'] }]), null)
+  assert.equal(usageFromStream([{ type: 'chunk', time: DAY_A, chunk: { type: 'usage', usage: { outputTokens: 1 } } }]), null)
+  assert.equal(usageFromStream(undefined), null)
 })
 
 test('routeFromEvent：request/context 与 request/header 提取路由', () => {
@@ -572,6 +604,17 @@ test('estimateRouteCost：DeepSeek 模型不在价目表内不计费', () => {
   assert.deepEqual(estimateRouteCost('deepseek-official/other-model', U(1, 1), PLAN), zeroCost())
 })
 
+test('estimateRouteCost：deepseek-flash（官方 API 名）按 v4-flash 价档计费', () => {
+  // 与 deepseek-v4-flash 同价：miss = (1M+100K)/1e6 × 1.5 = 1.65；
+  // hit = 2M/1e6 × 0.05 = 0.10；out = 500K/1e6 × 4.5 = 2.25 → 合计 4.00
+  const cost = estimateRouteCost(
+    'deepseek-official/deepseek-flash',
+    U(1_000_000, 500_000, { cacheReadTokens: 2_000_000, cacheWriteTokens: 100_000 }),
+    PLAN,
+  )
+  assert.deepEqual(cost, { deepseekYuan: 4.0, localYuan: 0, remoteYuan: 4.0, savedYuan: 0, totalYuan: 4.0 })
+})
+
 test('estimateRouteCost：本地按 GPU 负载折算电费（输出/未命中输入，缓存读不计）', () => {
   // 默认：decode 50 tok/s、prefill 1000 tok/s、600W、0.6 元/kWh
   // 输出 1M → 20000s；未命中输入 1M → 1000s；共 21000s = 3.5 kWh = 2.1 元
@@ -652,11 +695,52 @@ test('estimateRouteCost：关闭兜底时未映射本地模型等价远端费用
   assert.ok(Math.abs(cost.savedYuan + 2.0) < 1e-9)
 })
 
+test('estimateRouteCost：-local 后缀 provider 自动按本地口径计费（新引擎免配置）', () => {
+  // strata-local 不在默认 localProviders 显式列表内，但按 -local 后缀归属本地：
+  // 电费 = 500000/50 + 1000000/1000 = 11000s = 1.8333kWh × 0.6 = 1.1 元
+  // 远端等价 = 未映射兜底 flash：miss 1.5 + out 2.25 = 3.75；节约 2.65
+  assert.ok(!PLAN.localProviders.includes('strata-local'))
+  const cost = estimateRouteCost('strata-local/qwen3.8-flash-next-iq3_s', U(1_000_000, 500_000), PLAN)
+  assert.equal(cost.deepseekYuan, 0)
+  assert.ok(Math.abs(cost.localYuan - 1.1) < 1e-9)
+  assert.ok(Math.abs(cost.remoteYuan - 3.75) < 1e-9)
+  assert.ok(Math.abs(cost.savedYuan - 2.65) < 1e-9)
+  assert.ok(Math.abs(cost.totalYuan - cost.localYuan) < 1e-9)
+})
+
+test('estimateRouteCost：localProviderSuffix=null 时只认显式列表，后缀 provider 零费用', () => {
+  const plan = { ...PLAN, localProviderSuffix: null }
+  assert.deepEqual(estimateRouteCost('strata-local/qwen3.8-flash-next-iq3_s', U(1, 1), plan), zeroCost())
+  // 显式列表仍生效
+  assert.ok(estimateRouteCost('llama-local/Qwen-x', U(1, 1), plan).localYuan > 0)
+})
+
+test('estimateRouteCost：自定义后缀生效；deepseekProvider 归属优先于后缀', () => {
+  const plan = { ...PLAN, localProviderSuffix: '-gpu' }
+  assert.ok(estimateRouteCost('my-gpu/Qwen-x', U(1, 1), plan).localYuan > 0)
+  assert.deepEqual(estimateRouteCost('strata-local/qwen-x', U(1, 1), plan), zeroCost())
+  // 名为 *-local 的 DeepSeek 官方 provider 仍走价目表口径（先判 deepseekProvider）
+  const dsPlan = { ...PLAN, deepseekProvider: 'deepseek-local' }
+  const cost = estimateRouteCost('deepseek-local/deepseek-v4-flash', U(1_000_000, 500_000), dsPlan)
+  assert.ok(Math.abs(cost.deepseekYuan - 3.75) < 1e-9)
+  assert.equal(cost.localYuan, 0)
+})
+
+test('isLocalProvider：显式列表、后缀、关闭后缀三种归属', () => {
+  assert.ok(isLocalProvider(PLAN, 'llama-local'))
+  assert.ok(isLocalProvider(PLAN, 'strata-local'))
+  assert.ok(!isLocalProvider(PLAN, 'deepseek-official'))
+  assert.ok(!isLocalProvider(PLAN, 'other-provider'))
+  assert.ok(!isLocalProvider({ ...PLAN, localProviderSuffix: null }, 'strata-local'))
+  assert.ok(!isLocalProvider({ ...PLAN, localProviderSuffix: '' }, 'strata-local'))
+})
+
 test('defaultCostPlan：默认本地 provider 覆盖常见后端，等价远端默认兜底 flash 价', () => {
   const plan = defaultCostPlan()
   for (const p of ['llama-local', 'sglang-local', 'vllm-local', 'ollama']) {
     assert.ok(plan.localProviders.includes(p), `missing local provider ${p}`)
   }
+  assert.equal(plan.localProviderSuffix, '-local')
   assert.equal(plan.localFallbackRemoteModel, 'deepseek-v4-flash')
 })
 

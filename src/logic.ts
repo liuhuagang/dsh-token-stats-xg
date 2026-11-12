@@ -7,10 +7,13 @@
  * 去重语义与 DSH 内置 token-meter 的 tokenUsage 投影对齐（单 last 槽位、
  * 同 turn/step 重复样本替换而非累加、新步骤到来才计入总数），并在此基础上
  * 增加按日 / 按模型（provider/model）归属与请求计数：
- *   - assistant/chunk(usage) 提供流式早期样本（请求失败也能保留）
- *   - assistant/message(usage) 提供该步骤最终样本（替换同步骤的 chunk 样本）
- *   - 样本携带 event.time（按日归属）与 route（message 用 message.source，
- *     chunk 用最近一次 request/context 或 request/header 记录的路由）
+ *   - assistant/message(usage) 是该步骤的权威样本
+ *   - assistant/message 的内嵌压缩流（data.stream）里的 usage 记录是兜底：
+ *     上游事件词表里没有 `assistant/chunk`（只有 assistant/attempt /
+ *     assistant/message），直播增量走 cordis `agent/assistant-stream`，
+ *     落盘形态只有 message + stream，所以历史重放与实时走同一条路径
+ *   - 样本携带 event.time（按日归属）与 route（用 message.source，
+ *     缺失时回退最近一次 request/context 或 request/header 记录的路由）
  *
  * 同一 (turn, step) 的 usage 样本在合法日志中必然相邻，因此单槽位替换是
  * 无损的；折叠函数对"批量重放整段日志"与"实时单条事件"两种用法完全一致。
@@ -184,14 +187,23 @@ export const DEFAULT_DEEPSEEK_PRICES: Record<string, DeepseekModelPrice> = {
   'deepseek-v4-flash': { inputMiss: 1.5, inputHit: 0.05, output: 4.5 },
   'deepseek-v4-pro': { inputMiss: 4.5, inputHit: 0.15, output: 13.5 },
   'deepseek-v4-flash-vision-exp': { inputMiss: 1.5, inputHit: 0.05, output: 4.5 },
+  /** deepseek-flash：官方 API 现行模型名（与 deepseek-v4-flash 同价档） */
+  'deepseek-flash': { inputMiss: 1.5, inputHit: 0.05, output: 4.5 },
 }
 
 /** 计费计划：路由归属（DeepSeek / 本地）+ 单价 + 本地电费参数 */
 export interface CostPlan {
   /** DeepSeek 官方 provider 名（费用按价目表估算） */
   deepseekProvider: string
-  /** 按电费估算的本地 provider 名列表 */
+  /** 按电费估算的本地 provider 名列表（显式列举） */
   localProviders: string[]
+  /**
+   * 本地 provider 名后缀（默认 `'-local'`）：provider 以该后缀结尾即按本地
+   * 电费口径计费，与 `localProviders` 显式列表取并集。新增本地推理引擎
+   * （如 `strata-local`）无需改配置即可进入费用口径；`null` 或空串 = 关闭
+   * 后缀识别，只认 `localProviders`。
+   */
+  localProviderSuffix: string | null
   /** DeepSeek 价目表（模型名 → 单价；内置默认 + 配置覆盖） */
   deepseekPrices: Record<string, DeepseekModelPrice>
   /**
@@ -226,11 +238,15 @@ export interface CostPlan {
  * 等价远端兜底：本地量化模型名（如 Qwen3.8-27B-UD-IQ4_XS-…）查不到价目表
  * 时默认按 deepseek-v4-flash 官网价估算（可配置覆盖或关闭）——"本地跑 vs
  * 远端 API"对比的保守参考。
+ *
+ * 本地归属：显式列表 + `-local` 后缀并集——新引擎（strata-local 等）默认
+ * 自动进入电费与等价远端口径，不必再扩充 localProviders。
  */
 export function defaultCostPlan(): CostPlan {
   return {
     deepseekProvider: 'deepseek-official',
     localProviders: ['llama-local', 'sglang-local', 'vllm-local', 'ollama'],
+    localProviderSuffix: '-local',
     deepseekPrices: { ...DEFAULT_DEEPSEEK_PRICES },
     localToRemoteModel: {},
     localFallbackRemoteModel: 'deepseek-v4-flash',
@@ -307,12 +323,23 @@ export function remoteModelOf(plan: CostPlan, model: string): string {
 }
 
 /**
+ * 路由是否按本地口径计费：provider 在 localProviders 显式列表内，
+ * 或以 localProviderSuffix 后缀结尾（后缀为 null/空串时只认显式列表）。
+ */
+export function isLocalProvider(plan: CostPlan, provider: string): boolean {
+  if (plan.localProviders.includes(provider)) return true
+  const suffix = plan.localProviderSuffix
+  return suffix !== null && suffix.length > 0 && provider.endsWith(suffix)
+}
+
+/**
  * 单路由费用估算（对聚合 usage 直接计算——费用是 token 数的线性函数，
  * 与逐样本累加等价；物理上限兜底由 buildReport 统一施加）。
  *
  * 归属规则：provider 匹配 deepseekProvider → 按价目表计费（模型不在价目表
  * 内不计费），该路由本身就是远端费用（remoteYuan = deepseekYuan，节约为 0）；
- * provider 在 localProviders → 电费 = (输出 ÷ decode 吞吐 + 未命中输入 ÷
+ * provider 按本地口径（localProviders 或 localProviderSuffix 后缀）→ 电费 =
+ * (输出 ÷ decode 吞吐 + 未命中输入 ÷
  * prefill 吞吐) × 功耗 × 电价（缓存读/写不计），并额外估算"若走远端"的
  * 等价费用（按 localToRemoteModel 前缀映射或同名模型查价目表，仍查不到
  * 时按 localFallbackRemoteModel 兜底，再查不到为 0），折算节约 =
@@ -329,7 +356,7 @@ export function estimateRouteCost(route: string, usage: UsageBuckets, plan: Cost
     const totalYuan = remoteFee(usage, price)
     return { deepseekYuan: totalYuan, localYuan: 0, remoteYuan: totalYuan, savedYuan: 0, totalYuan }
   }
-  if (plan.localProviders.includes(provider)) {
+  if (isLocalProvider(plan, provider)) {
     const seconds = usage.outputTokens / plan.localDecodeTps
       + (usage.inputTokens + usage.cacheWriteTokens) / plan.localPrefillTps
     const kwh = seconds / 3600 * plan.localPowerWatts / 1000
@@ -534,11 +561,34 @@ export function foldToStored(fold: SessionFold): StoredSession {
 }
 
 /**
+ * 内嵌压缩流（上游 `AssistantStreamRecord[]`）里的 usage 记录。
+ *
+ * 上游把连续 delta 打包成 runs（`text-chunks` / `reasoning-chunks` 等），
+ * 非 delta 类型（usage / finish / …）保留为裸 `chunk` 记录（`time` + `chunk`）。
+ * `assistant/message` 通常自带 `usage` 字段；这里只作缺失时的兜底（例如中断的
+ * 尝试已把 usage 帧写进流但未落到事件字段）。
+ */
+export function usageFromStream(stream: unknown): UsageBuckets | null {
+  if (!Array.isArray(stream)) return null
+  for (const record of stream) {
+    if (typeof record !== 'object' || record === null) continue
+    const r = record as Record<string, unknown>
+    if (r['type'] !== 'chunk') continue
+    const chunk = r['chunk']
+    if (typeof chunk !== 'object' || chunk === null) continue
+    if ((chunk as Record<string, unknown>)['type'] !== 'usage') continue
+    const usage = normalizeUsage((chunk as Record<string, unknown>)['usage'])
+    if (usage !== null) return usage
+  }
+  return null
+}
+
+/**
  * 从一条会话事件提取 usage 样本（无样本返回 null）。
  *
  * 事件来源：批量重放（session.snapshotEvents() 全量）或实时（session/event）。
- * 路由归属：assistant/message 用 message.source（该消息的权威模型来源）；
- * chunk 样本用 `routeAt`（调用方维护的最近路由，来自 request/context 或
+ * 路由归属：`assistant/message` 用 message.source（该消息的权威模型来源）；
+ * 缺 source 时回退 `routeAt`（调用方维护的最近路由，来自 request/context 或
  * request/header）。
  */
 export function sampleFromEvent(
@@ -548,6 +598,10 @@ export function sampleFromEvent(
   const data = event.data
   if (typeof data !== 'object' || data === null) return null
   const d = data as Record<string, unknown>
+  // 仅历史路径：`assistant/chunk` 是 v0/v1 时代的会话事件，v1→v2 迁移边会消费它并把
+  // usage 嵌进 `assistant/message`（现词表只有 assistant/attempt / assistant/message）。
+  // 实时与已迁移日志不再出现它，只有 worker 的 v0 宽容回灌（scripts/backfill.mjs
+  // 直读旧 JSONL 行）会喂进来，故保留分支。
   if (event.type === 'assistant/chunk') {
     const chunk = d['chunk']
     if (typeof chunk !== 'object' || chunk === null) return null
@@ -559,7 +613,7 @@ export function sampleFromEvent(
     return { turn: d['turn'], step: d['step'], time: event.time, route: routeAt, source: 'chunk', usage }
   }
   if (event.type === 'assistant/message') {
-    const usage = normalizeUsage(d['usage'])
+    const usage = normalizeUsage(d['usage']) ?? usageFromStream(d['stream'])
     if (usage === null) return null
     if (!isFiniteNumber(d['turn']) || !isFiniteNumber(d['step'])) return null
     const message = d['message']
@@ -568,7 +622,7 @@ export function sampleFromEvent(
       turn: d['turn'],
       step: d['step'],
       time: event.time,
-      route: isRoutePair(source) ? { provider: source.provider, model: source.model } : null,
+      route: isRoutePair(source) ? { provider: source.provider, model: source.model } : routeAt,
       source: 'message',
       usage,
     }
@@ -1009,7 +1063,8 @@ export function renderReport(report: StatsReport): string {
     `估算费用 ${fmtYuan(c.totalYuan)}`
     + `（实际：DeepSeek API ${fmtYuan(c.deepseekYuan)} · 本地电费 ${fmtYuan(c.localYuan)}；`
     + `若全部走远端约 ${fmtYuan(c.remoteYuan)}，折算节约 ${fmtYuan(c.savedYuan)}。`
-    + '低估口径：DeepSeek 官网空闲时段价、本地按 GPU 负载折算电费且不超过满载上限、'
+    + '低估口径：DeepSeek 官网空闲时段价、本地按 GPU 负载折算电费（provider 显式列表或 -local 后缀归属）'
+    + '且不超过满载上限、'
     + '远端等价按同名/前缀映射模型（未映射兜底可配置）计）',
   )
 

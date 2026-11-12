@@ -17,13 +17,14 @@ usage 来自会话日志的 provider 上报（durable log，source of truth）�
 
 | 事件 | 字段 | 角色 |
 |------|------|------|
-| `assistant/chunk` | `data.chunk = { type:'usage', usage }` | 流式样本（请求失败也能保留） |
-| `assistant/message` | `data.usage` | 该步骤最终样本（替换同步骤 chunk 样本） |
+| `assistant/message` | `data.usage` | 该步骤的权威样本 |
+| `assistant/message` | `data.stream` 里的 `{ type:'chunk', chunk:{ type:'usage', usage } }` | 兜底样本：事件不带 usage 时取内嵌流里的 usage 记录（中断的尝试常常只有流内记录） |
+| `assistant/chunk`（仅历史 v0 回灌） | `data.chunk = { type:'usage', usage }` | v0/v1 时代事件，v1→v2 迁移会消费它并把 usage 嵌进 `assistant/message`；实时与已迁移日志都不再出现，只有停机 worker 直读旧 JSONL 行时可见 |
 
 去重语义与 DSH 内置 token-meter 的 `tokenUsage` 投影对齐：单 last 槽位，
 同一 `(turn, step)` 的重复样本**替换**而非累加（减旧加新），新步骤的样本
 才计一次请求。在此基础上增加按日（本地日期键）与按模型
-（`provider/model`，message 用 `message.source`，chunk 用最近一次
+（`provider/model`，message 用 `message.source`，缺 source 时回退最近一次
 `request/context` / `request/header` 记录的路由）归属。
 
 用量桶：`inputTokens`（未缓存输入）、`outputTokens`（含推理）、
@@ -129,18 +130,21 @@ composition 保证提供这两个服务，等待在毫秒级完成。
   "以低估时期"口径（实际高峰调用成本最高可达估算 2 倍）。严格区分缓存
   命中/未命中：`cacheReadTokens` 用命中价，`inputTokens` 与 `cacheWriteTokens`
   （缓存写官网不单独计费，归入未命中口径）用未命中价，输出用输出价。
-  内置价目表：deepseek-v4-flash / -vision-exp 输入 1.5（命中 0.05）/ 输出 4.5；
-  deepseek-v4-pro 输入 4.5（命中 0.15）/ 输出 13.5。
+  内置价目表：deepseek-v4-flash / deepseek-flash（官方 API 名）/ -vision-exp
+  输入 1.5（命中 0.05）/ 输出 4.5；deepseek-v4-pro 输入 4.5（命中 0.15）/
+  输出 13.5。
 - **本地模型**（默认 provider 列表 `['llama-local', 'sglang-local',
-  'vllm-local', 'ollama']`）：按 **GPU 负载折算电费** —— 只对真正消耗算力的
+  'vllm-local', 'ollama']`，**并集**任何以 `-local` 结尾的 provider（如
+  `strata-local`；后缀可配 `localProviderSuffix`，设 `null` 只认显式列表）：
+  按 **GPU 负载折算电费** —— 只对真正消耗算力的
   token 折算时间：`输出 ÷ decode吞吐 + 未命中输入 ÷ prefill吞吐`，乘功耗与
   电价；**缓存读/写不计**（KV 缓存拉取能耗可忽略）。默认参数：整机功耗
   600W、电价 0.6 元/kWh、decode 50 tok/s、prefill 1000 tok/s。**物理上限
   兜底**：有限窗口下本地电费不超过"窗口天数 × 24h × 功耗 × 电价"（即 600W
   满载约 8.6 元/天），超出部分按比例分摊到各路由/日/会话，任何参数偏差
   都不会算出物理上不可能的数值。
-- **未匹配的 route**（provider 不在配置列表、模型不在价目表）费用为 0，
-  报告中该行费用显示 ¥0.00。
+- **未匹配的 route**（provider 既不在显式列表也不以 `-local` 结尾，或 DeepSeek
+  路由的模型不在价目表）费用为 0，报告中该行费用显示 ¥0.00。
 - **等价远端费用与折算节约**：对本地路由额外估算"若走远端"的假设费用——
   按 `localToRemoteModel` 映射（本地模型名 → 远端价目表模型名）查价目表。
   映射键按**前缀匹配**（精确命中优先，其次最长前缀），一条
@@ -201,7 +205,8 @@ GET /token-stats/api/report?days=1|3|7[&limit=N]
         # ---- 费用估算（默认值即下方注释值）----
         # deepseekProvider: 'deepseek-official'       # DeepSeek 官方 provider 名
         # localProviders: ['llama-local', 'sglang-local', 'vllm-local', 'ollama']
-        #                                              # 按电费估算的本地 provider 列表
+        #                                              # 按电费估算的本地 provider 显式列表
+        # localProviderSuffix: '-local'                # 后缀并集：*-local 一律按本地口径（null 关闭）
         # deepseekPrices: {}                         # 价目表覆盖（元/百万 tokens，空闲价）
         #                                              # 例：{ 'deepseek-v4-flash': { inputMiss: 1.5, inputHit: 0.05, output: 4.5 } }
         # localToRemoteModel: {}                     # 本地模型名 → 远端价目表模型名（键按前缀匹配）
@@ -221,8 +226,9 @@ GET /token-stats/api/report?days=1|3|7[&limit=N]
 # tsc 宿主编译 → 客户端类型检查 → 产物验证 → 单元测试）
 node scripts/build.mjs
 # 可选：DSH_CHECKOUT 环境变量指定 DSH checkout 路径（默认 D:/deepseek-harness）
-# 部署（先删后拷，避免旧文件残留）
-复制 lib/ 与 package.json 到 ~/.dsh/profiles/web/node_modules/dsh-token-stats-xg/
+# 部署：web profile 已把本插件声明为 link: 依赖（2026-10-12 迁移，
+# node_modules/dsh-token-stats-xg 是本仓库 plugins/dsh-token-stats-xg 的符号链接），
+# 构建通过即完成部署，勿向 node_modules/ 复制文件
 # 重启 DSH 生效（Ctrl+C → pnpm dsh web）
 ```
 
