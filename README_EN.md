@@ -33,10 +33,12 @@ The plugin registers on the global ctx (receives all sessions, including subagen
 
 **Hot layer + archive layer** (`<dir>`, default `~/.dsh/token-stats/`):
 
-- `token-stats.json` (**hot layer**): holds only the sessions **announced/active during the current process run** (the few sessions currently producing events). Each call debounces disk writes (default 2000ms, atomic tmp+rename replacement) and **only the hot layer is written** — write volume and hot-layer size are independent of total history.
-- `archive.jsonl` (**archive layer**): **append-only**, one line per session (`{v, id, entry, archivedAt}`). Sessions are **finalized** into it one by one when the process stops (`finalizeOnStop`, default true) and removed from the hot layer; sessions announced again later are rebuilt wholesale from their durable log (idempotent replay — nothing lost, nothing double-counted). Duplicate lines for the same id are compacted proportionally at startup (last-wins).
+- `token-stats.json` (**hot layer**): holds only the sessions **announced/active during the current process run** (the few sessions currently producing events). Each call debounces an **async** disk write (default 2000ms, `fs/promises` + atomic tmp+rename; stop-time finalize stays synchronous) and **only the hot layer is written** — write volume and hot-layer size are independent of total history.
+- `archive.jsonl` (**archive layer**): **append-only**, one line per session (`{v, id, entry, archivedAt}`). Sessions are **finalized** into it one by one when the process stops (`finalizeOnStop`, default true) and removed from the hot layer; sessions announced again later are rebuilt wholesale from their durable log (idempotent replay — nothing lost, nothing double-counted). Duplicate lines for the same id are compacted at startup (last-wins) once there are ≥16 duplicates or >20% duplicate lines.
 
 Query paths (`token_stats` tool / REST `/token-stats/api/report` / Web dashboard) **merge the hot layer with the archive into a full session view** (hot wins, avoiding double counting), so history is **fully traceable** — including usage before plugin installation and old sessions never announced in this process (established by the backfill below).
+
+**Title backfill is rate-limited**: query paths resolve missing session titles from `session/title` log events. Reading a title = cold-reading a whole durable log via session-query (synchronous decompression + parsing that blocks the host — a major stutter source once history grows), so four guards apply: ① parse results are cached in-process, **including negative results** (sessions confirmed to have no title event — common for subagents — are never re-read); ② rounds are throttled (≥30s apart); ③ each round is batched (≤12 sessions, oldest `createdAt` first); ④ sessions whose compressed log exceeds `materializeMaxSizeBytes` are skipped (left to the out-of-process worker, or naturally filled by event folding when the session is next announced).
 
 ## Full History Traceability (on-demand materialization + out-of-process worker)
 
@@ -72,7 +74,7 @@ Implementation note: the `tools` / `webServer` services are declared as inject h
 
 On top of usage statistics, cost estimation is applied and priced by route (`provider/model`):
 
-- **DeepSeek official** (default provider `deepseek-official`): estimated at the official "Models & Pricing" page **off-peak** prices (2026-08 version, CNY per million tokens) — the low-peak price is half the peak price, an "underestimates at low-peak" convention (actual peak-hour calls can cost up to 2x the estimate). Strictly distinguishes cache hit/miss: `cacheReadTokens` uses the hit price, `inputTokens` and `cacheWriteTokens` (cache writes are not separately billed by the official page, so they fall into the miss convention) use the miss price, and output uses the output price. Built-in price table: deepseek-v4-flash / deepseek-flash (official API name) / -vision-exp input 1.5 (hit 0.05) / output 4.5; deepseek-v4-pro input 4.5 (hit 0.15) / output 13.5.
+- **DeepSeek official** (default provider `deepseek-official`): estimated at the official "Models & Pricing" page **off-peak** prices (2026-09-10 price-revision version, cross-checked against the official site in 2026-12; CNY per million tokens) — the off-peak price is half the peak price, an "underestimates at off-peak" convention (actual peak-hour calls can cost up to 2x the estimate). Strictly distinguishes cache hit/miss: `cacheReadTokens` uses the hit price, `inputTokens` and `cacheWriteTokens` (cache writes are not separately billed by the official page, so they fall into the miss convention) use the miss price, and output uses the output price. Built-in price table: deepseek-flash (the current official model name) / deepseek-v4-flash / -vision-exp (the latter two are retired; calls are served by V4.1-Flash and billed at the Flash price) input 1 (hit 0.02) / output 4; deepseek-v4-pro input 4.5 (hit 0.15) / output 13.5.
 - **Local models** (default provider list `['llama-local', 'sglang-local', 'vllm-local', 'ollama']`, **unioned** with any provider whose name ends in `-local` — e.g. `strata-local`; the suffix is configurable via `localProviderSuffix`, set `null` to honour only the explicit list): priced by **GPU-load-derived electricity cost** — only the tokens that actually consume compute are converted to time: `output ÷ decode throughput + uncached input ÷ prefill throughput`, multiplied by power draw and electricity price; **cache read/write is not counted** (the energy of fetching an KV cache is negligible). Default parameters: full-machine power 600W, electricity price 0.6 CNY/kWh, decode 50 tok/s, prefill 1000 tok/s. **Physical upper-bound fallback**: within a limited window, local electricity cost does not exceed "window days × 24h × power × electricity price" (i.e. ~8.6 CNY/day at 600W full load); any excess is apportioned across each route/day/session, so no parameter deviation can produce a physically impossible number.
 - **Unmatched routes** (provider neither in the explicit list nor ending in `-local`, or a DeepSeek route whose model is not in the price table) have a cost of 0, and that row shows ¥0.00 in the report.
 - **Equivalent remote cost & estimated savings**: for local routes, an additional hypothetical "if run remotely" cost is estimated by looking up the price table through the `localToRemoteModel` mapping (local model name → remote price-table model name). Mapping keys match by **prefix** (exact hit first, then the longest prefix), so a single `'Qwen3.8-27B': 'deepseek-v4-flash'` covers quantized variants like `Qwen3.8-27B-UD-IQ4_XS-…`; on a mapping miss the lookup falls back to **same-name** (local `llama-local/deepseek-v4-flash` is priced directly at the official `deepseek-v4-flash` price); if that also misses (quantized names are not in the table), `localFallbackRemoteModel` applies (default `deepseek-v4-flash` price, configurable or disabled with null). `remoteYuan` = actual DeepSeek cost + local equivalent remote cost (i.e. the total "if everything ran remotely"); `savedYuan` = estimated savings = `remoteYuan - totalYuan`, contributed only by local routes. **Convention note**: savings are an **opportunity cost** (local compute is a sunk cost; electricity is only the marginal cost), not cash savings; with the fallback disabled and a local model absent from the price table (and unmapped), the equivalent remote cost is 0 and savings show as negative — a signal that local deployment is more expensive than remote.
@@ -85,14 +87,14 @@ The "Token Statistics" tab in the DSH Web client's session view area (`conversat
 
 - Title row + time-dimension switch (Today / 3 days / 7 days / All)
 - Statistics card row: Total / Input (incl. cache) / Output / Cache read / Estimated cost (broken down into DeepSeek and local electricity) / Estimated savings (with "if everything ran remotely ≈ ¥X", and an estimation-convention footnote at the bottom of the page)
-- Main bar chart: by hour (24 buckets) for the Today window, by day for the other windows (last 14 days shown when exceeding 14 days)
+- Main bar chart: by hour (24 buckets of the calendar day 00–23, aggregated from each session's persisted hourly buckets `byHour` — covering the session's full lifetime, consistent with the Today total) for the Today window, by day for the other windows (last 14 days shown when exceeding 14 days). Sessions persisted before the upgrade carry no historical hourly data (their hours show as zero) and are backfilled automatically once replayed upon reactivation
 - Dual lists by model / by session (with cost column) + recent-call details (first 10 entries of the in-memory ring buffer)
 
 Data flow: the client polls the host REST API every 5s (polling stops when the tab is switched away / unloaded):
 
 ```
 GET /token-stats/api/report?days=1|3|7[&limit=N]
-→ { report: StatsReport, byHour: HourBucketRow[] | null }   // byHour is non-null only for days=1
+→ { report: StatsReport, byHour: HourBucketRow[] | null }   // byHour is non-null only for days=1; aggregated from the full session view (not the recent ring buffer)
 ```
 
 All colors use DSH theme tokens (`--dsw-alias-*`), adapting to light/dark themes.
@@ -110,7 +112,7 @@ The client half is a single-file bundle (`lib/client.js`, bundled by tsdown, loa
         # enabled: true  # master switch (default true)
         # dir: ...       # state directory (default ~/.dsh/token-stats)
         # flushMs: 2000  # disk-write debounce (default 2000)
-        # recentLimit: 200
+        # recentLimit: 200             # ring-buffer cap for the recent-call detail list (the hourly chart now uses persisted hourly buckets and no longer depends on it)
         # finalizeOnStop: true     # finalize hot sessions into archive.jsonl on stop (default true)
         # materializeMaxSizeBytes: 8388608  # on-demand log size cap (default 8MB, 0 disables)
         # ---- Cost estimation (defaults are the commented values below) ----
@@ -119,7 +121,7 @@ The client half is a single-file bundle (`lib/client.js`, bundled by tsdown, loa
         #                                              # explicit local providers priced at electricity cost
         # localProviderSuffix: '-local'                # suffix union: any *-local provider counts as local (null disables)
         # deepseekPrices: {}                         # price-table override (CNY per million tokens, off-peak)
-        #                                              # e.g. { 'deepseek-v4-flash': { inputMiss: 1.5, inputHit: 0.05, output: 4.5 } }
+        #                                              # e.g. { 'deepseek-flash': { inputMiss: 1, inputHit: 0.02, output: 4 } }
         # localToRemoteModel: {}                     # local model name → remote price-table model name (keys match by prefix)
         #                                              # e.g. { 'Qwen3.8-27B': 'deepseek-v4-flash' } covers all quantized variants
         # localFallbackRemoteModel: 'deepseek-v4-flash'

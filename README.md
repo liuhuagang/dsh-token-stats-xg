@@ -51,18 +51,27 @@ cacheWriteTokens + outputTokens`（推理不重复计）。
 **热层 + 归档层**（`<dir>` 默认 `~/.dsh/token-stats/`）：
 
 - `token-stats.json`（**热层**）：只保存**本次进程内公告/活跃的会话**（当前
-  正在产生事件的少数会话）。每次调用防抖写盘（默认 2000ms，tmp+rename
-  原子替换），**只写热层**——写盘与热层体积与历史总量无关。
+  正在产生事件的少数会话）。每次调用防抖**异步**写盘（默认 2000ms，
+  fs/promises + tmp/rename 原子替换；进程停止收尾仍同步写），**只写热层**——
+  写盘与热层体积与历史总量无关。
 - `archive.jsonl`（**归档层**）：**只追加**、每会话一行
   （`{v, id, entry, archivedAt}`）。会话在进程停止（`finalizeOnStop`，
   默认 true）时逐条**终态化**追加进归档并从热层移除；之后再次公告的会话
   从 durable 日志整体重建回热层（重放幂等，不丢不重）。同 id 重复行在
-  启动时按比例自动压实（last-wins）。
+  启动时自动压实（last-wins）：重复行 ≥16 条或占比 >20% 即触发。
 
 查询路径（`token_stats` 工具 / REST `/token-stats/api/report` / Web 看板）
 把热层与归档**合并为全量会话视图**（热层优先，避免重复计数），因此历史可
 **完整追溯**——含插件安装前发生、以及从未在本进程公告过的旧会话（后者由
 回填建立基线，见下）。
+
+**标题回填限流**：查询路径会为缺标题的会话解析日志中的 `session/title`
+事件补标题（读标题 = 经 session-query 冷读整段日志，同步解压 + 解析会阻塞
+宿主，历史长后是显著卡顿源），因此有四重保护：①解析结果进程内缓存——
+**含无标题的负结果**（确认无标题事件的会话，常见于子代理，不再重读）；
+②轮次节流（轮间 ≥30s）；③每轮分批（≤12 个，createdAt 最旧优先）；
+④日志压缩体积超过 `materializeMaxSizeBytes` 的会话跳过（留给停机 worker，
+或会话再次激活时由事件折叠自然补上）。
 
 ## 历史可追溯（按需物化 + 进程外 worker）
 
@@ -126,12 +135,14 @@ composition 保证提供这两个服务，等待在毫秒级完成。
 用量统计之上叠加费用估算，按路由（`provider/model`）归属计价：
 
 - **DeepSeek 官方**（默认 provider `deepseek-official`）：按官网"模型 & 价格"
-  页**空闲时段**价（2026-08 版，元/百万 tokens）估算——低谷价 = 高峰价一半，
+  页**空闲时段**价（2026-09-10 调价版，2026-12 核对官网；元/百万 tokens）估算
+  ——低谷价 = 高峰价一半，
   "以低估时期"口径（实际高峰调用成本最高可达估算 2 倍）。严格区分缓存
   命中/未命中：`cacheReadTokens` 用命中价，`inputTokens` 与 `cacheWriteTokens`
   （缓存写官网不单独计费，归入未命中口径）用未命中价，输出用输出价。
-  内置价目表：deepseek-v4-flash / deepseek-flash（官方 API 名）/ -vision-exp
-  输入 1.5（命中 0.05）/ 输出 4.5；deepseek-v4-pro 输入 4.5（命中 0.15）/
+  内置价目表：deepseek-flash（官方现行模型名）/ deepseek-v4-flash /
+  -vision-exp（后两者已下线，调用由 V4.1-Flash 服务并按 Flash 价计费）
+  输入 1（命中 0.02）/ 输出 4；deepseek-v4-pro 输入 4.5（命中 0.15）/
   输出 13.5。
 - **本地模型**（默认 provider 列表 `['llama-local', 'sglang-local',
   'vllm-local', 'ollama']`，**并集**任何以 `-local` 结尾的 provider（如
@@ -171,14 +182,17 @@ DeepSeek 开放平台用量面板：
 - 标题行 + 时间维度切换（今日 / 3 日 / 7 日 / 全部）
 - 统计卡片行：合计 / 输入（含缓存）/ 输出 / 缓存读 / 估算费用（DeepSeek
   与本地电费拆分）/ 折算节约（附"若全部走远端约 ¥X"，页面底部有估算口径脚注）
-- 主柱状图：今日窗口按小时（24 桶），其余窗口按日（超过 14 天显示最近 14 天）
+- 主柱状图：今日窗口按小时（当日 00–23 共 24 桶，从各会话持久化的小时桶
+  `byHour` 聚合——覆盖会话全生命周期，合计与今日总量一致），其余窗口按日
+  （超过 14 天显示最近 14 天）。升级前落盘的会话没有历史小时数据（对应小时
+  显示为零），会话再次激活重放日志后自动补齐
 - 按模型 / 按会话双列表（含费用列）+ 最近调用明细（内存环形缓冲前 10 条）
 
 数据流：客户端每 5s 轮询宿主 REST API（页签切走即卸载停止轮询）：
 
 ```
 GET /token-stats/api/report?days=1|3|7[&limit=N]
-→ { report: StatsReport, byHour: HourBucketRow[] | null }   // byHour 仅 days=1 非 null
+→ { report: StatsReport, byHour: HourBucketRow[] | null }   // byHour 仅 days=1 非 null；从全量会话视图聚合（非 recent 环形缓冲）
 ```
 
 颜色全部使用 DSH 主题 token（`--dsw-alias-*`），浅色/深色主题自适应。
@@ -199,7 +213,7 @@ GET /token-stats/api/report?days=1|3|7[&limit=N]
         # enabled: true  # 总开关（默认 true）
         # dir: ...       # 状态目录（默认 ~/.dsh/token-stats）
         # flushMs: 2000  # 写盘防抖（默认 2000）
-        # recentLimit: 200
+        # recentLimit: 200             # "最近调用"明细环形缓冲上限（小时直方图已改用持久化小时桶，不再依赖本缓冲）
         # finalizeOnStop: true     # 停时把热层会话终态追加进 archive.jsonl（默认 true）
         # materializeMaxSizeBytes: 8388608  # 按需物化日志体积上限（默认 8MB，0=关闭）
         # ---- 费用估算（默认值即下方注释值）----
@@ -208,7 +222,7 @@ GET /token-stats/api/report?days=1|3|7[&limit=N]
         #                                              # 按电费估算的本地 provider 显式列表
         # localProviderSuffix: '-local'                # 后缀并集：*-local 一律按本地口径（null 关闭）
         # deepseekPrices: {}                         # 价目表覆盖（元/百万 tokens，空闲价）
-        #                                              # 例：{ 'deepseek-v4-flash': { inputMiss: 1.5, inputHit: 0.05, output: 4.5 } }
+        #                                              # 例：{ 'deepseek-flash': { inputMiss: 1, inputHit: 0.02, output: 4 } }
         # localToRemoteModel: {}                     # 本地模型名 → 远端价目表模型名（键按前缀匹配）
         #                                              # 例：{ 'Qwen3.8-27B': 'deepseek-v4-flash' } 覆盖所有量化变体
         # localFallbackRemoteModel: 'deepseek-v4-flash'

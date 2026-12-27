@@ -91,7 +91,7 @@ export interface HourRow {
 /** /token-stats/api/report 响应 */
 export interface ReportResponse {
   report: Report
-  /** days=1 时非 null（24 个固定轴小时桶，含零桶） */
+  /** days=1 时非 null（当日 00–23 共 24 桶，从全量会话视图的持久化小时桶聚合，含零桶） */
   byHour: HourRow[] | null
 }
 

@@ -20,13 +20,13 @@
  * 去重语义与 DSH 内置 token-meter 的 tokenUsage 投影一致（同 turn/step
  * 重复样本替换而非累加），另加按日 / 按模型（provider/model）归属。
  *
- * 持久化：<dir>/token-stats.json（默认 ~/.dsh/token-stats/），防抖写盘，
+ * 持久化：<dir>/token-stats.json（默认 ~/.dsh/token-stats/），防抖异步写盘，
  * 进程重启后恢复累计值；会话再次激活时由批量折叠刷新其条目。
  *
  * 查询面：
  *   - 模型工具 token_stats（总览 / 按会话 / 按日 / 按模型 / 最近调用）
  *   - REST API /token-stats/api/report（Web 看板数据源，?days= 窗口过滤，
- *     days=1 时附带 byHour 小时直方图）
+ *     days=1 时附带 byHour 小时直方图，从全量会话视图的持久化小时桶聚合）
  * tools / webServer 服务声明为 inject 硬依赖：composition 树并行激活所有
  * 条目，不等待的话 apply 执行时服务可能尚未就绪（注册静默丢失）。
  */
@@ -52,6 +52,7 @@ import {
   hourlyHistogram,
   loadState,
   mergedSessions,
+  NO_TITLE_SENTINEL,
   pushRecent,
   readArchiveFile,
   renderReport,
@@ -60,6 +61,10 @@ import {
   routeLabel,
   sampleFromEvent,
   saveState,
+  saveStateAsync,
+  selectTitleBackfillTargets,
+  shouldCompactArchive,
+  shouldRunTitleBackfill,
   stateFilePath,
   totalTokens,
   type CostPlan,
@@ -216,7 +221,7 @@ export interface Config {
   logCalls?: boolean
   /** 状态写盘防抖（毫秒），默认 2000 */
   flushMs?: number
-  /** 内存"最近调用"环形缓冲上限，默认 200 */
+  /** 内存"最近调用"环形缓冲上限，默认 200（仅用于"最近调用"明细段；小时直方图改用持久化小时桶，不再依赖本缓冲） */
   recentLimit?: number
   /**
    * 分层存储：进程（插件）停止时把热层会话终态逐条追加进 archive.jsonl 并
@@ -303,8 +308,7 @@ export function apply(ctx: Context, config: Config): void {
   const readArchive = readArchiveFile(archiveFile)
   const archived = readArchive.map
   // 同 id 重复行达到阈值时在启动时压实一次（去重，last-wins），之后只追加
-  if (readArchive.lines > 0 && readArchive.duplicateLines > 0
-    && (readArchive.duplicateLines >= 64 || readArchive.duplicateLines > readArchive.lines * 0.2)) {
+  if (shouldCompactArchive(readArchive.lines, readArchive.duplicateLines)) {
     try {
       rewriteArchive(archiveFile, archived, Date.now())
       console.log(`[token-stats] archive compacted: ${readArchive.lines} lines -> ${archived.size} sessions`)
@@ -365,13 +369,37 @@ export function apply(ctx: Context, config: Config): void {
 
   let flushTimer: ReturnType<typeof setTimeout> | undefined
   let dirty = false
+  let flushInFlight: Promise<void> | undefined
+  let flushRetry = false
+  /** 周期防抖写盘：异步写（fs/promises），在途写串行、写失败回挂脏标记 */
   function flushNow(): void {
     if (!dirty) return
+    if (flushInFlight !== undefined) {
+      flushRetry = true // 在途写期间状态可能又变了：完成后再排一轮
+      return
+    }
     dirty = false
+    flushInFlight = saveStateAsync(stateFile, state)
+      .catch(error => {
+        dirty = true // 写失败保持脏标记，交给下一轮防抖重试
+        console.warn(`[token-stats] state save failed: ${String(error)}`)
+      })
+      .finally(() => {
+        flushInFlight = undefined
+        if (flushRetry) {
+          flushRetry = false
+          dirty = true
+          scheduleFlush()
+        }
+      })
+  }
+  /** 停时收尾：同步写（进程退出前必须落盘，不等异步在途写） */
+  function flushNowSync(): void {
+    dirty = false
+    flushRetry = false
     try {
       saveState(stateFile, state)
     } catch (error) {
-      dirty = true // 写失败保持脏标记，交给下一轮防抖重试
       console.warn(`[token-stats] state save failed: ${String(error)}`)
     }
   }
@@ -392,7 +420,7 @@ export function apply(ctx: Context, config: Config): void {
         flushTimer = undefined
       }
       if (config.finalizeOnStop === false) {
-        flushNow()
+        flushNowSync()
         return
       }
       // 停时终态化：全部热层会话追加进归档并清空热层，使 token-stats.json
@@ -408,7 +436,7 @@ export function apply(ctx: Context, config: Config): void {
         }
       } catch (error) {
         console.warn(`[token-stats] stop finalize failed: ${String(error)}`)
-        flushNow()
+        flushNowSync()
       }
     }
   }, 'token-stats:state')
@@ -438,40 +466,97 @@ export function apply(ctx: Context, config: Config): void {
   }
 
   const sessionQuery = ctx.get('sessionQuery') as SessionQueryService | undefined
-  /** 已解析的会话标题缓存（回填过的 id 不再重复读日志） */
+  /**
+   * 会话标题解析缓存（回填过的 id 不再重复读日志）：
+   * 值为解析到的标题；值为空串 = 已确认该会话日志无标题事件（负结果哨兵，
+   * 与 dsh-session-quality 同口径）。缺了哨兵时，无标题会话（常见于子代理）
+   * 会在每次 /report、token_stats 调用中被反复整段冷读日志（读盘 + 逐帧
+   * zstd 解压 + 全量 JSON.parse，全在宿主事件循环上），历史一长就是秒级卡顿。
+   */
   const titleCache = new Map<string, string>()
+
+  /** 标题回填节奏：轮间最小间隔 / 每轮会话上限（读标题 = 冷读整段日志，必须分批限流） */
+  const TITLE_BACKFILL_MIN_INTERVAL_MS = 30_000
+  const TITLE_BACKFILL_BATCH = 12
+  let titlesLastRunAt = 0
+  let titlesInFlight = false
+  let titlesFollowUp: ReturnType<typeof setTimeout> | undefined
+
+  /** 排一轮后续回填（unref；插件卸载时清理） */
+  function scheduleTitleFollowUp(): void {
+    if (titlesFollowUp !== undefined) return
+    titlesFollowUp = setTimeout(() => {
+      titlesFollowUp = undefined
+      void backfillTitles()
+    }, TITLE_BACKFILL_MIN_INTERVAL_MS)
+    ;(titlesFollowUp as { unref?: () => void }).unref?.()
+  }
 
   /**
    * 为缺少标题的跟踪会话回填标题：折叠持久化/内存日志中的 session/title
    * 事件（session-query 优先用内存日志，缺失时读持久化日志）。解析结果写入
-   * 状态（随下一次 flush 落盘）。可选依赖：sessionQuery 缺失时静默跳过。
+   * 状态（随下一次 flush 落盘）；无标题会话记负结果哨兵，同一进程内不重复
+   * 读日志。轮次节流 + 每轮分批 + 大日志体积门槛（复用 materializeMaxSizeBytes：
+   * 冷读大日志的解压/解析是同步成本，超过门槛的留给停机 worker）。
+   * 可选依赖：sessionQuery 缺失时静默跳过。
    */
   async function backfillTitles(): Promise<void> {
-    if (sessionQuery === undefined) return
-    const need = Object.keys(state.sessions).filter(id =>
-      state.sessions[id]!.title === undefined && !titleCache.has(id))
+    if (sessionQuery === undefined || titlesInFlight) return
+    const now = Date.now()
+    if (!shouldRunTitleBackfill(titlesLastRunAt, now, TITLE_BACKFILL_MIN_INTERVAL_MS)) return
+    const need = selectTitleBackfillTargets(state.sessions, new Set(titleCache.keys()), TITLE_BACKFILL_BATCH)
     if (need.length === 0) return
-    let results: Awaited<ReturnType<SessionQueryService['readTitleSnapshots']>>
+    titlesLastRunAt = now
+    titlesInFlight = true
+    let targets = need
     try {
-      results = await sessionQuery.readTitleSnapshots(need)
-    } catch (error) {
-      console.warn(`[token-stats] title backfill failed: ${String(error)}`)
-      return
-    }
-    let changed = false
-    results.forEach((result, i) => {
-      const id = need[i]
-      if (id === undefined || result.status !== 'fulfilled') return
-      const title = result.value?.title?.title
-      if (typeof title !== 'string' || title.length === 0) return
-      titleCache.set(id, title)
-      const session = state.sessions[id]
-      if (session !== undefined && session.title === undefined) {
-        session.title = title
-        changed = true
+      // 体积门槛：与按需物化同一判据——冷读整段大日志会同步抢占事件循环
+      const persistence = ctx.get('sessionPersistence') as PersistenceStatService | undefined
+      if (materializeMaxBytes > 0 && persistence !== undefined) {
+        const kept: string[] = []
+        for (const id of need) {
+          try {
+            const stat = await persistence.stat(id)
+            const size = Number(stat?.sizeBytes ?? NaN)
+            if (Number.isFinite(size) && size > materializeMaxBytes) continue // 不记哨兵：留待停机 worker 或会话再次激活时由事件折叠补标题
+          } catch {
+            // stat 失败放行：仍尝试读标题（读失败会被 rejected 隔离）
+          }
+          kept.push(id)
+        }
+        targets = kept
       }
-    })
-    if (changed) scheduleFlush()
+      if (targets.length === 0) return
+      let results: Awaited<ReturnType<SessionQueryService['readTitleSnapshots']>>
+      try {
+        results = await sessionQuery.readTitleSnapshots(targets)
+      } catch (error) {
+        console.warn(`[token-stats] title backfill failed: ${String(error)}`)
+        return
+      }
+      let changed = false
+      results.forEach((result, i) => {
+        const id = targets[i]
+        if (id === undefined || result.status !== 'fulfilled') return // rejected（会话不可读/不存在）不缓存，下轮再试
+        const title = result.value?.title?.title
+        if (typeof title === 'string' && title.length > 0) {
+          titleCache.set(id, title)
+          const session = state.sessions[id]
+          if (session !== undefined && session.title === undefined) {
+            session.title = title
+            changed = true
+          }
+        } else {
+          // 负结果哨兵：日志确认无标题事件的会话不再重复读取（见 titleCache 注释）
+          titleCache.set(id, NO_TITLE_SENTINEL)
+        }
+      })
+      if (changed) scheduleFlush()
+      // 本轮取满上限：可能还有待回填会话，排后续轮次
+      if (need.length >= TITLE_BACKFILL_BATCH) scheduleTitleFollowUp()
+    } finally {
+      titlesInFlight = false
+    }
   }
 
   /**
@@ -588,16 +673,19 @@ export function apply(ctx: Context, config: Config): void {
         if (idParam !== undefined && idParam.length > 0) requestMaterialize(idParam)
         const days = intParam(url.searchParams.get('days'), 1, 3650)
         const limit = intParam(url.searchParams.get('limit'), 1, 100)
-        const report = buildReport(fullState(), {
+        const now = Date.now()
+        const view = fullState()
+        const report = buildReport(view, {
           days,
           limit,
-          now: Date.now(),
+          now,
           recent,
           costPlan,
         })
-        // 小时直方图只在"今日"窗口有意义（数据边界：环形缓冲覆盖范围）
+        // 小时直方图只在"今日"窗口呈现：从全量会话视图的持久化小时桶聚合
+        // （覆盖会话全生命周期，合计与按日聚合同口径），不再依赖内存 recent 环形缓冲
         const byHour: HourBucketRow[] | null = days === 1
-          ? hourlyHistogram(recent, Date.now(), 24)
+          ? hourlyHistogram(view.sessions, now)
           : null
         json(res, 200, { report, byHour })
       } catch (error) {
@@ -740,11 +828,17 @@ export function apply(ctx: Context, config: Config): void {
     presentCall: args => ({ card: 'generic', title: '查询 Token 用量统计', kind: 'other', rawInput: args }),
   }))
 
-  // 启动后延迟回填一次历史标题（不阻塞启动；查询路径仍有兜底回填）
+  // 启动后延迟回填历史标题（节流 + 分批 + 大日志门槛，不再整段重读；查询路径兜底同判据）
   ctx.effect(() => {
     const warmup = setTimeout(() => { void backfillTitles() }, 3_000)
     warmup.unref?.()
-    return () => clearTimeout(warmup)
+    return () => {
+      clearTimeout(warmup)
+      if (titlesFollowUp !== undefined) {
+        clearTimeout(titlesFollowUp)
+        titlesFollowUp = undefined
+      }
+    }
   }, 'token-stats:title-warmup')
 
   console.log(

@@ -20,6 +20,7 @@
  */
 
 import { appendFileSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { mkdir, rename, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 
 /** Token 用量桶（五个字段恒在；缺失字段归一化为 0） */
@@ -55,6 +56,12 @@ export interface DayAgg {
   byRoute: Record<string, RouteAgg>
 }
 
+/** 单小时聚合：请求数 + 用量（看板小时柱状图；键 = hourKey 本地时区 YYYY-MM-DDTHH） */
+export interface HourAgg {
+  requests: number
+  usage: UsageBuckets
+}
+
 /** 持久化的单会话统计（日志折叠结果；日志本身是 source of truth） */
 export interface StoredSession {
   cwd?: string
@@ -68,6 +75,8 @@ export interface StoredSession {
   /** 最近一次 usage 样本时间（ms）；无样本为 0 */
   lastActivity: number
   byDay: Record<string, DayAgg>
+  /** 按小时聚合（与 byDay 同生命周期持久化；键 = hourKey 本地时区 YYYY-MM-DDTHH）；升级前的旧记录视为空 */
+  byHour: Record<string, HourAgg>
 }
 
 /** 全量状态（state.json 内容） */
@@ -85,6 +94,7 @@ export interface SessionFold {
   totals: UsageBuckets
   lastActivity: number
   byDay: Record<string, DayAgg>
+  byHour: Record<string, HourAgg>
   /** 最近一次路由记录（request/context 或 request/header）；chunk 样本的归属路由 */
   route: RouteKey | null
   /** 最近一次 usage 样本（同步骤新样本替换；新步骤到来时已计入 totals） */
@@ -167,8 +177,8 @@ export function totalTokens(u: UsageBuckets): number {
 /**
  * DeepSeek 单价（元/百万 tokens）。
  *
- * 口径：官网"模型 & 价格"页（2026-08 版）的**空闲时段**价格（= 高峰时段
- * 一半；高峰为北京时间周一至五 9:00-12:00、14:00-18:00）——"以低估时期"
+ * 口径：官网"模型 & 价格"页（2026-09-10 调价版，2026-12 核对官网；= 高峰
+ * 时段价格一半；高峰为北京时间周一至五 9:00-12:00、14:00-18:00）——"以低估时期"
  * 估算，即假设全部调用落在空闲时段，实际高峰调用成本最高可达估算的 2 倍。
  * 缓存写（cacheWriteTokens）官网不单独计费（落盘由未命中价涵盖），归入
  * 未命中输入口径。
@@ -182,13 +192,13 @@ export interface DeepseekModelPrice {
   output: number
 }
 
-/** 内置 DeepSeek 价目表（官网空闲时段价，2026-08 版；可通过配置覆盖/扩充） */
+/** 内置 DeepSeek 价目表（官网空闲时段价，2026-09-10 调价版；可通过配置覆盖/扩充） */
 export const DEFAULT_DEEPSEEK_PRICES: Record<string, DeepseekModelPrice> = {
-  'deepseek-v4-flash': { inputMiss: 1.5, inputHit: 0.05, output: 4.5 },
+  'deepseek-v4-flash': { inputMiss: 1, inputHit: 0.02, output: 4 },
   'deepseek-v4-pro': { inputMiss: 4.5, inputHit: 0.15, output: 13.5 },
-  'deepseek-v4-flash-vision-exp': { inputMiss: 1.5, inputHit: 0.05, output: 4.5 },
-  /** deepseek-flash：官方 API 现行模型名（与 deepseek-v4-flash 同价档） */
-  'deepseek-flash': { inputMiss: 1.5, inputHit: 0.05, output: 4.5 },
+  'deepseek-v4-flash-vision-exp': { inputMiss: 1, inputHit: 0.02, output: 4 },
+  /** deepseek-flash：官方 API 现行模型名（V4.1-Flash 服务；旧名 v4-flash / -vision-exp 已下线，同样按 Flash 价计费） */
+  'deepseek-flash': { inputMiss: 1, inputHit: 0.02, output: 4 },
 }
 
 /** 计费计划：路由归属（DeepSeek / 本地）+ 单价 + 本地电费参数 */
@@ -385,6 +395,11 @@ export function dayKey(ts: number): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
 }
 
+/** 本地时区小时桶键 YYYY-MM-DDTHH（与 dayKey 同口径，用于 byHour 聚合） */
+export function hourKey(ts: number): string {
+  return `${dayKey(ts)}T${`${new Date(ts).getHours()}`.padStart(2, '0')}`
+}
+
 /** 路由展示名 */
 export function routeLabel(route: RouteKey | null): string {
   return route === null ? 'unknown' : `${route.provider}/${route.model}`
@@ -425,15 +440,16 @@ export function normalizeUsage(raw: unknown): UsageBuckets | null {
 
 /** 新建一个会话折叠器 */
 export function createSessionFold(meta: { cwd?: string; agentPreset?: string; createdAt: number }): SessionFold {
-  return { meta, requests: 0, totals: emptyUsage(), lastActivity: 0, byDay: {}, route: null, last: null }
+  return { meta, requests: 0, totals: emptyUsage(), lastActivity: 0, byDay: {}, byHour: {}, route: null, last: null }
 }
 
 /**
  * 把一条 usage 样本折进会话状态（原地修改，批量重放与实时事件共用）。
  *
  * 语义：同一 (turn, step) 的重复样本替换旧值 —— 会话 totals、日桶用量、
- * 路由桶用量都做"减旧加新"，路由请求数从旧路由转到新路由（最终样本的
- * 路由持有该次调用的请求计数）；新步骤的样本才使会话/日桶 requests +1。
+ * 路由桶用量、小时桶用量都做"减旧加新"，路由请求数从旧路由转到新路由
+ * （最终样本的路由持有该次调用的请求计数），小时桶请求数转到最终样本
+ * 所在的小时；新步骤的样本才使会话/日桶 requests +1。
  */
 export function foldUsageSample(fold: SessionFold, sample: UsageSample): void {
   const previous = fold.last !== null
@@ -444,10 +460,12 @@ export function foldUsageSample(fold: SessionFold, sample: UsageSample): void {
   if (previous !== null && usageEqual(previous.buckets, sample.usage)) return
 
   if (previous !== null) {
-    // 替换：先减去旧样本（会话总量 + 旧日桶/旧路由桶）
+    // 替换：先减去旧样本（会话总量 + 旧日桶/旧路由桶 + 旧小时桶）
     fold.totals = subUsage(fold.totals, previous.buckets)
     removeSample(fold.byDay, previous.time, previous.route, previous.buckets)
     adjustRouteRequest(fold.byDay, previous.time, routeLabel(previous.route), -1)
+    removeHourSample(fold.byHour, previous.time, previous.buckets)
+    adjustHourRequest(fold.byHour, previous.time, -1)
   } else {
     fold.requests += 1
     adjustDayRequest(fold.byDay, sample.time, 1)
@@ -456,6 +474,8 @@ export function foldUsageSample(fold: SessionFold, sample: UsageSample): void {
   fold.totals = addUsage(fold.totals, sample.usage)
   addSample(fold.byDay, sample.time, sample.route, sample.usage)
   adjustRouteRequest(fold.byDay, sample.time, routeLabel(sample.route), 1)
+  addHourSample(fold.byHour, sample.time, sample.usage)
+  adjustHourRequest(fold.byHour, sample.time, 1)
   fold.lastActivity = Math.max(fold.lastActivity, sample.time)
   fold.last = { turn: sample.turn, step: sample.step, time: sample.time, route: sample.route, buckets: sample.usage }
 }
@@ -541,6 +561,42 @@ function adjustRouteRequest(byDay: Record<string, DayAgg>, time: number, routeKe
   if (rb.requests <= 0 && usageEqual(rb.usage, emptyUsage())) delete bucket.byRoute[routeKey]
 }
 
+/** 从小时桶中减去一个样本的用量（请求数由 adjustHourRequest 维护） */
+function removeHourSample(byHour: Record<string, HourAgg>, time: number, usage: UsageBuckets): void {
+  const key = hourKey(time)
+  const bucket = byHour[key]
+  if (bucket === undefined) return
+  bucket.usage = subUsage(bucket.usage, usage)
+  if (bucket.requests === 0 && usageEqual(bucket.usage, emptyUsage())) delete byHour[key]
+}
+
+/** 向小时桶中加一个样本的用量（请求数由 adjustHourRequest 维护） */
+function addHourSample(byHour: Record<string, HourAgg>, time: number, usage: UsageBuckets): void {
+  const key = hourKey(time)
+  let bucket = byHour[key]
+  if (bucket === undefined) {
+    bucket = { requests: 0, usage: emptyUsage() }
+    byHour[key] = bucket
+  }
+  bucket.usage = addUsage(bucket.usage, usage)
+}
+
+/** 小时桶请求数增减；减到 0 且用量清零的条目被清理（跨小时替换时计数转到新小时） */
+function adjustHourRequest(byHour: Record<string, HourAgg>, time: number, delta: number): void {
+  const key = hourKey(time)
+  let bucket = byHour[key]
+  if (bucket === undefined) {
+    if (delta > 0) {
+      bucket = { requests: 0, usage: emptyUsage() }
+      byHour[key] = bucket
+    } else {
+      return
+    }
+  }
+  bucket.requests += delta
+  if (bucket.requests <= 0 && usageEqual(bucket.usage, emptyUsage())) delete byHour[key]
+}
+
 /** 一条样本进入日桶时是否"新步骤"（请求计数归属在 foldUsageSample 内完成） */
 export function isStepBoundary(fold: SessionFold, turn: number, step: number): boolean {
   return fold.last === null || fold.last.turn !== turn || fold.last.step !== step
@@ -557,6 +613,7 @@ export function foldToStored(fold: SessionFold): StoredSession {
     totals: fold.totals,
     lastActivity: fold.lastActivity,
     byDay: fold.byDay,
+    byHour: fold.byHour,
   }
 }
 
@@ -738,6 +795,20 @@ export function sanitizeStoredSession(value: unknown): StoredSession | null {
       }
     }
   }
+  const byHour: Record<string, HourAgg> = {}
+  const byHourRaw = v['byHour']
+  if (typeof byHourRaw === 'object' && byHourRaw !== null) {
+    for (const [hour, hv] of Object.entries(byHourRaw as Record<string, unknown>)) {
+      if (typeof hv !== 'object' || hv === null) continue
+      const usage = normalizeUsage((hv as Record<string, unknown>)['usage'])
+      if (usage === null) continue
+      const requests = (hv as Record<string, unknown>)['requests']
+      byHour[hour] = {
+        requests: isFiniteNumber(requests) && requests >= 0 ? requests : 0,
+        usage,
+      }
+    }
+  }
   return {
     ...typeof v['cwd'] === 'string' ? { cwd: v['cwd'] } : {},
     ...typeof v['agentPreset'] === 'string' ? { agentPreset: v['agentPreset'] } : {},
@@ -747,15 +818,32 @@ export function sanitizeStoredSession(value: unknown): StoredSession | null {
     totals,
     lastActivity: isFiniteNumber(v['lastActivity']) && v['lastActivity'] >= 0 ? v['lastActivity'] : 0,
     byDay,
+    byHour,
   }
 }
 
-/** 写状态文件（先写临时文件再原子改名，避免半截文件） */
+/** 写状态文件（先写临时文件再原子改名，避免半截文件）；停时/压实路径同步写 */
 export function saveState(file: string, state: TokenStatsState): void {
   mkdirSync(join(file, '..'), { recursive: true })
   const tmp = `${file}.tmp`
   writeFileSync(tmp, JSON.stringify(state), 'utf8')
   renameSync(tmp, file)
+}
+
+/** 异步写序号（唯一临时文件名，避免与同步写/上一笔在途写互相覆盖） */
+let saveSeq = 0
+
+/**
+ * 周期防抖写盘（异步）：快照 stringify 同步完成，mkdir/write/rename 走
+ * fs/promises——热层增大后同步 writeFile+rename 会阻塞宿主事件循环，
+ * 周期路径一律用本函数；停止收尾仍用同步 saveState（进程退出前必须落盘）。
+ */
+export async function saveStateAsync(file: string, state: TokenStatsState): Promise<void> {
+  const text = JSON.stringify(state)
+  await mkdir(join(file, '..'), { recursive: true })
+  const tmp = `${file}.${process.pid}.${++saveSeq}.tmp`
+  await writeFile(tmp, text, 'utf8')
+  await rename(tmp, file)
 }
 
 // ---------- 报告 ----------
@@ -1134,35 +1222,35 @@ export interface HourBucketRow {
 }
 
 /**
- * 从最近调用环形缓冲构建固定轴的小时直方图（本地时区，含零桶）。
+ * 从全量会话视图构建固定轴的小时直方图（本地时区，含零桶）。
  *
- * 返回恰好 `hours` 个桶，从最旧到最新，最后一桶覆盖当前小时。
- * 缓冲覆盖早于窗口起点的小时恒为零——这是数据边界，由调用方按窗口选择呈现。
- * 超出轴范围的条目（时钟漂移产生的未来桶）被丢弃。
+ * 从各会话的持久化小时桶（StoredSession.byHour）聚合——覆盖会话全生命周期
+ * （不限于本进程观察到的调用），合计与报告的按日聚合同口径。返回恰好 24 个
+ * 桶（`now` 所在自然日的 00:00–23:00），从最旧到最新，最后一桶为当前小时。
+ * 其它日期与非法小时键不参与；无小时桶的会话（升级前落盘的记录）贡献为零。
  */
 export function hourlyHistogram(
-  recent: readonly RecentCommit[],
+  sessions: Readonly<Record<string, StoredSession>>,
   now: number,
-  hours: number,
 ): HourBucketRow[] {
-  const hourMs = 3_600_000
-  const n = Math.max(1, Math.min(168, Math.trunc(hours)))
-  const currentStart = Math.floor(now / hourMs) * hourMs
-  const cutoff = currentStart - (n - 1) * hourMs
+  const prefix = `${dayKey(now)}T`
   const buckets: HourBucketRow[] = []
-  for (let i = n - 1; i >= 0; i -= 1) {
-    const time = currentStart - i * hourMs
-    const hour = `${new Date(time).getHours()}`.padStart(2, '0')
-    buckets.push({ time, hour, requests: 0, usage: emptyUsage(), totalTokens: 0 })
+  for (let h = 0; h < 24; h += 1) {
+    const d = new Date(now)
+    d.setHours(h, 0, 0, 0)
+    buckets.push({ time: d.getTime(), hour: `${h}`.padStart(2, '0'), requests: 0, usage: emptyUsage(), totalTokens: 0 })
   }
-  for (const commit of recent) {
-    if (commit.time < cutoff) continue
-    const idx = Math.floor((commit.time - currentStart) / hourMs) + n - 1
-    if (idx < 0 || idx >= n) continue
-    const bucket = buckets[idx]!
-    bucket.requests += 1
-    bucket.usage = addUsage(bucket.usage, commit.usage)
-    bucket.totalTokens = totalTokens(bucket.usage)
+  for (const session of Object.values(sessions)) {
+    for (const [key, agg] of Object.entries(session.byHour)) {
+      if (!key.startsWith(prefix)) continue
+      const h = Number(key.slice(prefix.length))
+      if (!Number.isInteger(h) || h < 0 || h > 23) continue
+      const bucket = buckets[h]
+      if (bucket === undefined) continue
+      bucket.requests += agg.requests
+      bucket.usage = addUsage(bucket.usage, agg.usage)
+      bucket.totalTokens = totalTokens(bucket.usage)
+    }
   }
   return buckets
 }
@@ -1244,6 +1332,69 @@ export function loadArchiveText(text: string): Map<string, StoredSession> {
   return map
 }
 
+/**
+ * 单遍扫描归档文本：last-wins Map + 合法行/重复行统计（与
+ * loadArchiveText + countArchiveDuplicates 的组合结果完全一致）。
+ * readArchiveFile 用它——归档可达数十 MB，逐行 JSON.parse 解析两遍
+ * 会在启动与热重载时同步阻塞宿主事件循环。
+ */
+export function scanArchiveText(text: string): { map: Map<string, StoredSession>; lines: number; duplicateLines: number } {
+  const map = new Map<string, StoredSession>()
+  let lines = 0
+  let duplicateLines = 0
+  for (const line of text.split('\n')) {
+    const parsed = parseArchiveLine(line)
+    if (parsed === null) continue
+    lines += 1
+    if (map.has(parsed.id)) duplicateLines += 1
+    map.set(parsed.id, parsed.entry)
+  }
+  return { map, lines, duplicateLines }
+}
+
+/**
+ * 归档压实判定（启动装载后）：重复行 ≥16，或重复行占比 >20%。
+ * 阈值从 ≥64 下调——每次停机 finalize 都会追加全部热层会话，
+ * 小阈值让重复行尽早收敛，归档体积（装载/热重载/查询合并成本）不再单调膨胀。
+ */
+export function shouldCompactArchive(lines: number, duplicateLines: number): boolean {
+  return lines > 0 && duplicateLines > 0 && (duplicateLines >= 16 || duplicateLines * 5 > lines)
+}
+
+/**
+ * 标题回填的负结果哨兵：已确认该会话日志无 session/title 事件
+ * （常见于子代理会话），同一进程内不再整段重读其日志。
+ */
+export const NO_TITLE_SENTINEL = ''
+
+/**
+ * 待回填标题的会话：热层 title 缺失且未处理过（titleCache 键集）；按
+ * createdAt 升序取前 limit 个（旧会话更可能已终态，标题已稳定落盘）。
+ */
+export function selectTitleBackfillTargets(
+  sessions: Record<string, StoredSession>,
+  resolved: ReadonlySet<string>,
+  limit: number,
+): string[] {
+  const ids: string[] = []
+  for (const [id, session] of Object.entries(sessions)) {
+    if (session.title !== undefined) continue
+    if (resolved.has(id)) continue
+    ids.push(id)
+  }
+  if (limit > 0 && ids.length > limit) {
+    return ids
+      .sort((a, b) => (sessions[a]!.createdAt - sessions[b]!.createdAt) || (a < b ? -1 : 1))
+      .slice(0, limit)
+  }
+  return ids
+}
+
+/** 标题回填轮次节流判定：从未运行（lastRunAt=0）直接放行，否则距上一轮 ≥ minIntervalMs 才开新轮 */
+export function shouldRunTitleBackfill(lastRunAt: number, now: number, minIntervalMs: number): boolean {
+  return lastRunAt === 0 || now - lastRunAt >= minIntervalMs
+}
+
 /** Map → 归档文本（按 id 字典序，确定性输出；末尾换行） */
 export function serializeArchive(map: Map<string, StoredSession>, archivedAt: number): string {
   const lines: string[] = []
@@ -1255,7 +1406,7 @@ export function serializeArchive(map: Map<string, StoredSession>, archivedAt: nu
   return lines.length > 0 ? `${lines.join('\n')}\n` : ''
 }
 
-/** 读取归档文件并统计（不存在/损坏按空处理） */
+/** 读取归档文件并统计（不存在/损坏按空处理；单遍扫描，见 scanArchiveText） */
 export function readArchiveFile(file: string): { map: Map<string, StoredSession>; lines: number; duplicateLines: number } {
   let raw: string
   try {
@@ -1263,8 +1414,7 @@ export function readArchiveFile(file: string): { map: Map<string, StoredSession>
   } catch {
     return { map: new Map<string, StoredSession>(), lines: 0, duplicateLines: 0 }
   }
-  const { lines, duplicateLines } = countArchiveDuplicates(raw)
-  return { map: loadArchiveText(raw), lines, duplicateLines }
+  return scanArchiveText(raw)
 }
 
 /** 全量重写归档（去重压实；先写临时文件再原子改名） */

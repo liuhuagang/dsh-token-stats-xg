@@ -5,7 +5,7 @@
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, writeFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, writeFileSync, readdirSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
@@ -25,11 +25,13 @@ import {
   foldSessionEvents,
   foldToStored,
   foldUsageSample,
+  hourKey,
   hourlyHistogram,
   isLocalProvider,
   loadArchiveText,
   loadState,
   mergedSessions,
+  NO_TITLE_SENTINEL,
   normalizeUsage,
   parseArchiveLine,
   pushRecent,
@@ -39,8 +41,14 @@ import {
   routeFromEvent,
   routeLabel,
   sampleFromEvent,
+  sanitizeStoredSession,
   saveState,
+  saveStateAsync,
+  scanArchiveText,
+  selectTitleBackfillTargets,
   serializeArchive,
+  shouldCompactArchive,
+  shouldRunTitleBackfill,
   stateFilePath,
   titleFromEvent,
   totalTokens,
@@ -276,6 +284,8 @@ test('foldToStored：丢弃内存态 last/route，保留聚合值', () => {
   assert.equal(stored.requests, 1)
   assert.deepEqual(stored.totals, U(1, 2))
   assert.equal(stored.lastActivity, DAY_A)
+  // 小时桶随折叠持久化（DAY_A = 2026-08-20T10:00 本地）
+  assert.deepEqual(stored.byHour[hourKey(DAY_A)], { requests: 1, usage: U(1, 2) })
 })
 
 // ---------- 事件提取 ----------
@@ -368,6 +378,10 @@ test('saveState/loadState：往返一致；文件缺失/损坏回退空状态', 
           byDay: {
             '2026-08-20': { requests: 2, usage: U(4, 8), byRoute: { 'p/m': { requests: 2, usage: U(4, 8) } } },
             '2026-08-21': { requests: 1, usage: U(6, 12, { cacheReadTokens: 2 }), byRoute: {} },
+          },
+          byHour: {
+            '2026-08-20T10': { requests: 2, usage: U(4, 8) },
+            '2026-08-21T09': { requests: 1, usage: U(6, 12, { cacheReadTokens: 2 }) },
           },
         },
       },
@@ -548,56 +562,106 @@ test('addUsage：逐桶累加', () => {
 
 // ---------- 小时直方图 ----------
 
-test('hourlyHistogram：固定轴（含零桶）与桶归属', () => {
+test('hourlyHistogram：从全量会话视图聚合持久化小时桶（当日 24 桶，含零桶）', () => {
   const now = ts('2026-08-21T12:30:00')
-  const commits = [
-    { time: ts('2026-08-21T11:59:00'), sessionId: 's', route: null, source: 'message', usage: U(10, 1) },
-    { time: ts('2026-08-21T12:01:00'), sessionId: 's', route: null, source: 'message', usage: U(20, 2) },
-    { time: ts('2026-08-21T09:59:00'), sessionId: 's', route: null, source: 'message', usage: U(5, 5) },
-    { time: ts('2026-08-20T12:59:00'), sessionId: 's', route: null, source: 'message', usage: U(99, 9) }, // 窗口外（cutoff 08-20 13:00）
-    { time: ts('2026-08-21T13:30:00'), sessionId: 's', route: null, source: 'message', usage: U(88, 8) }, // 未来时钟漂移，丢弃
-  ]
-  const rows = hourlyHistogram(commits, now, 24)
+  const sessions = {
+    'session-a': {
+      createdAt: 0, requests: 2, totals: U(30, 3), lastActivity: now, byDay: {},
+      byHour: {
+        '2026-08-21T11': { requests: 1, usage: U(10, 1) },
+        '2026-08-21T12': { requests: 1, usage: U(20, 2) },
+      },
+    },
+    'session-b': {
+      createdAt: 0, requests: 2, totals: U(14, 6), lastActivity: now, byDay: {},
+      byHour: {
+        '2026-08-21T12': { requests: 1, usage: U(3, 3, { cacheReadTokens: 4 }) },
+        '2026-08-20T23': { requests: 1, usage: U(99, 9) }, // 前一日，不计
+        '2026-08-21T25': { requests: 1, usage: U(88, 8) }, // 非法小时，不计
+      },
+    },
+  }
+  const rows = hourlyHistogram(sessions, now)
   assert.equal(rows.length, 24)
-  assert.equal(rows[0].hour, '13') // 前一日 13:00
-  assert.equal(rows[23].hour, '12') // 当前小时
+  assert.equal(rows[0].hour, '00')
+  assert.equal(rows[23].hour, '23')
   const byHour = new Map(rows.map(r => [r.hour, r]))
   assert.equal(byHour.get('11').requests, 1)
   assert.equal(byHour.get('11').usage.inputTokens, 10)
-  assert.equal(byHour.get('12').usage.inputTokens, 20)
-  assert.equal(byHour.get('09').usage.inputTokens, 5)
-  assert.equal(byHour.get('13').requests, 0)
-  assert.equal(rows.reduce((sum, r) => sum + r.requests, 0), 3)
-  assert.equal(rows.reduce((sum, r) => sum + r.totalTokens, 0), totalTokens(U(35, 8)))
+  assert.equal(byHour.get('12').requests, 2) // 两会话同小时聚合
+  assert.equal(byHour.get('12').usage.inputTokens, 23)
+  assert.equal(byHour.get('12').usage.cacheReadTokens, 4)
+  assert.equal(byHour.get('12').totalTokens, totalTokens(U(23, 5, { cacheReadTokens: 4 })))
+  assert.equal(byHour.get('09').requests, 0) // 零桶
+  assert.equal(rows.reduce((sum, r) => sum + r.requests, 0), 3) // 只计当日 3 次调用（a 的 11/12 点 + b 的 12 点）
+  assert.equal(rows.reduce((sum, r) => sum + r.totalTokens, 0), totalTokens(U(33, 6, { cacheReadTokens: 4 })))
 })
 
-test('hourlyHistogram：空缓冲返回全零轴；hours=1 只覆盖当前小时', () => {
+test('hourlyHistogram：空视图返回全零轴；桶起点为当日整点', () => {
   const now = ts('2026-08-21T12:30:00')
-  const rows = hourlyHistogram([], now, 24)
+  const rows = hourlyHistogram({}, now)
   assert.equal(rows.length, 24)
   assert.ok(rows.every(r => r.requests === 0 && r.totalTokens === 0))
-  const single = hourlyHistogram([
-    { time: ts('2026-08-21T12:10:00'), sessionId: 's', route: null, source: 'message', usage: U(3, 3) },
-    { time: ts('2026-08-21T11:59:00'), sessionId: 's', route: null, source: 'message', usage: U(4, 4) },
-  ], now, 1)
-  assert.equal(single.length, 1)
-  assert.equal(single[0].hour, '12')
-  assert.equal(single[0].requests, 1)
-  assert.equal(single[0].usage.inputTokens, 3)
+  assert.equal(rows[0].time, ts('2026-08-21T00:00:00'))
+  assert.equal(rows[12].time, ts('2026-08-21T12:00:00'))
+  assert.equal(rows[23].time, ts('2026-08-21T23:00:00'))
+})
+
+test('foldUsageSample：小时桶随样本累计（新步骤 +1 请求、替换减旧加新、跨小时转移）', () => {
+  const fold = createSessionFold({ createdAt: 0 })
+  const H11 = ts('2026-08-21T11:10:00')
+  const H12 = ts('2026-08-21T12:10:00')
+  const sample = (turn, step, time, usage) => ({ turn, step, time, route: { provider: 'p', model: 'm' }, source: 'message', usage })
+  // 新步骤：小时桶 +1 请求
+  foldUsageSample(fold, sample(1, 1, H11, U(10, 5)))
+  assert.equal(fold.byHour[hourKey(H11)].requests, 1)
+  assert.deepEqual(fold.byHour[hourKey(H11)].usage, U(10, 5))
+  // 同步骤替换（跨小时）：旧小时清零清理，计数转到新小时
+  foldUsageSample(fold, sample(1, 1, H12, U(20, 7)))
+  assert.equal(fold.byHour[hourKey(H11)], undefined)
+  assert.equal(fold.byHour[hourKey(H12)].requests, 1)
+  assert.deepEqual(fold.byHour[hourKey(H12)].usage, U(20, 7))
+  // 相同用量替换：无操作
+  foldUsageSample(fold, sample(1, 1, H12, U(20, 7)))
+  assert.equal(fold.byHour[hourKey(H12)].requests, 1)
+  // 同小时新步骤：请求累加
+  foldUsageSample(fold, sample(2, 1, H12, U(1, 1)))
+  assert.equal(fold.byHour[hourKey(H12)].requests, 2)
+  assert.deepEqual(fold.byHour[hourKey(H12)].usage, U(21, 8))
+  // foldToStored 携带 byHour
+  assert.deepEqual(foldToStored(fold).byHour[hourKey(H12)], { requests: 2, usage: U(21, 8) })
+})
+
+test('sanitizeStoredSession：小时桶缺失/非法宽容（缺失视为空，非法条目跳过）', () => {
+  const base = { createdAt: 0, requests: 0, totals: U(0, 0), lastActivity: 0, byDay: {} }
+  assert.deepEqual(sanitizeStoredSession(base), { createdAt: 0, requests: 0, totals: U(0, 0), lastActivity: 0, byDay: {}, byHour: {} })
+  const parsed = sanitizeStoredSession({
+    ...base,
+    byHour: {
+      '2026-08-21T12': { requests: 2, usage: U(3, 4) },
+      '2026-08-21T13': { requests: -1, usage: { inputTokens: 'x', outputTokens: 1 } }, // usage 非法，跳过
+      '2026-08-21T14': 'not object', // 非对象，跳过
+      '2026-08-21T15': { usage: U(1, 1) }, // requests 缺失 → 0
+    },
+  })
+  assert.deepEqual(parsed.byHour['2026-08-21T12'], { requests: 2, usage: U(3, 4) })
+  assert.equal('2026-08-21T13' in parsed.byHour, false)
+  assert.equal('2026-08-21T14' in parsed.byHour, false)
+  assert.deepEqual(parsed.byHour['2026-08-21T15'], { requests: 0, usage: U(1, 1) })
 })
 
 // ---------- 费用估算 ----------
 
 test('estimateRouteCost：DeepSeek 命中/未命中/输出分档，缓存写归未命中', () => {
-  // deepseek-v4-flash 空闲价：miss 1.5 / hit 0.05 / out 4.5（元/百万）
-  // miss = (1,000,000 + 100,000)/1e6 × 1.5 = 1.65；hit = 2,000,000/1e6 × 0.05 = 0.10
-  // out = 500,000/1e6 × 4.5 = 2.25 → deepseek 合计 4.00
+  // deepseek-v4-flash 空闲价（2026-09-10 调价版）：miss 1 / hit 0.02 / out 4（元/百万）
+  // miss = (1,000,000 + 100,000)/1e6 × 1 = 1.10；hit = 2,000,000/1e6 × 0.02 = 0.04
+  // out = 500,000/1e6 × 4 = 2.00 → deepseek 合计 3.14
   const cost = estimateRouteCost(
     'deepseek-official/deepseek-v4-flash',
     U(1_000_000, 500_000, { cacheReadTokens: 2_000_000, cacheWriteTokens: 100_000 }),
     PLAN,
   )
-  assert.deepEqual(cost, { deepseekYuan: 4.0, localYuan: 0, remoteYuan: 4.0, savedYuan: 0, totalYuan: 4.0 })
+  assert.deepEqual(cost, { deepseekYuan: 3.14, localYuan: 0, remoteYuan: 3.14, savedYuan: 0, totalYuan: 3.14 })
 })
 
 test('estimateRouteCost：DeepSeek 模型不在价目表内不计费', () => {
@@ -605,14 +669,14 @@ test('estimateRouteCost：DeepSeek 模型不在价目表内不计费', () => {
 })
 
 test('estimateRouteCost：deepseek-flash（官方 API 名）按 v4-flash 价档计费', () => {
-  // 与 deepseek-v4-flash 同价：miss = (1M+100K)/1e6 × 1.5 = 1.65；
-  // hit = 2M/1e6 × 0.05 = 0.10；out = 500K/1e6 × 4.5 = 2.25 → 合计 4.00
+  // 与 deepseek-v4-flash 同价：miss = (1M+100K)/1e6 × 1 = 1.10；
+  // hit = 2M/1e6 × 0.02 = 0.04；out = 500K/1e6 × 4 = 2.00 → 合计 3.14
   const cost = estimateRouteCost(
     'deepseek-official/deepseek-flash',
     U(1_000_000, 500_000, { cacheReadTokens: 2_000_000, cacheWriteTokens: 100_000 }),
     PLAN,
   )
-  assert.deepEqual(cost, { deepseekYuan: 4.0, localYuan: 0, remoteYuan: 4.0, savedYuan: 0, totalYuan: 4.0 })
+  assert.deepEqual(cost, { deepseekYuan: 3.14, localYuan: 0, remoteYuan: 3.14, savedYuan: 0, totalYuan: 3.14 })
 })
 
 test('estimateRouteCost：本地按 GPU 负载折算电费（输出/未命中输入，缓存读不计）', () => {
@@ -620,21 +684,21 @@ test('estimateRouteCost：本地按 GPU 负载折算电费（输出/未命中输
   // 输出 1M → 20000s；未命中输入 1M → 1000s；共 21000s = 3.5 kWh = 2.1 元
   const cost = estimateRouteCost('llama-local/Qwen-x', U(1_000_000, 1_000_000), PLAN)
   assert.ok(Math.abs(cost.localYuan - 2.1) < 1e-9)
-  // Qwen-x 不在价目表 → 兜底 flash 价：miss 1M×1.5 + out 1M×4.5 = 6.0
-  assert.ok(Math.abs(cost.remoteYuan - 6.0) < 1e-9)
-  assert.ok(Math.abs(cost.savedYuan - 3.9) < 1e-9)
+  // Qwen-x 不在价目表 → 兜底 flash 价：miss 1M×1 + out 1M×4 = 5.0
+  assert.ok(Math.abs(cost.remoteYuan - 5.0) < 1e-9)
+  assert.ok(Math.abs(cost.savedYuan - 2.9) < 1e-9)
   assert.equal(cost.deepseekYuan, 0)
   assert.ok(Math.abs(cost.totalYuan - cost.localYuan) < 1e-9)
   // 缓存读不折算 GPU 时间：大量缓存读电费为 0，但远端等价仍按命中价计
   const cacheOnly = estimateRouteCost('llama-local/Qwen-x', U(0, 0, { cacheReadTokens: 100_000_000 }), PLAN)
   assert.equal(cacheOnly.localYuan, 0)
-  assert.ok(Math.abs(cacheOnly.remoteYuan - 5.0) < 1e-9) // 100M × 0.05/百万
-  assert.ok(Math.abs(cacheOnly.savedYuan - 5.0) < 1e-9)
-  // 纯输出 1M → 20000s = 3.3333 kWh = 2.0 元；远端等价 = 1M × 4.5 = 4.5
+  assert.ok(Math.abs(cacheOnly.remoteYuan - 2.0) < 1e-9) // 100M × 0.02/百万
+  assert.ok(Math.abs(cacheOnly.savedYuan - 2.0) < 1e-9)
+  // 纯输出 1M → 20000s = 3.3333 kWh = 2.0 元；远端等价 = 1M × 4 = 4.0
   const outOnly = estimateRouteCost('llama-local/Qwen-x', U(0, 1_000_000), PLAN)
   assert.ok(Math.abs(outOnly.localYuan - 2.0) < 1e-9)
-  assert.ok(Math.abs(outOnly.remoteYuan - 4.5) < 1e-9)
-  assert.ok(Math.abs(outOnly.savedYuan - 2.5) < 1e-9)
+  assert.ok(Math.abs(outOnly.remoteYuan - 4.0) < 1e-9)
+  assert.ok(Math.abs(outOnly.savedYuan - 2.0) < 1e-9)
 })
 
 test('estimateRouteCost：未知/未配置计费的 route 为零费用', () => {
@@ -645,7 +709,7 @@ test('estimateRouteCost：未知/未配置计费的 route 为零费用', () => {
 
 test('estimateRouteCost：本地路由按同名模型估算等价远端费用与折算节约', () => {
   // 同名映射：llama-local/deepseek-v4-flash 按 deepseek-v4-flash 官网价计
-  // 远端等价 = 4.0（同 DeepSeek 分档）；电费 = 11100s = 1.85kWh × 0.6 = 1.11 元
+  // 远端等价 = 3.14（同 DeepSeek 分档）；电费 = 11100s = 1.85kWh × 0.6 = 1.11 元
   const cost = estimateRouteCost(
     'llama-local/deepseek-v4-flash',
     U(1_000_000, 500_000, { cacheReadTokens: 2_000_000, cacheWriteTokens: 100_000 }),
@@ -653,39 +717,39 @@ test('estimateRouteCost：本地路由按同名模型估算等价远端费用与
   )
   assert.equal(cost.deepseekYuan, 0)
   assert.ok(Math.abs(cost.localYuan - 1.11) < 1e-9)
-  assert.ok(Math.abs(cost.remoteYuan - 4.0) < 1e-9)
-  assert.ok(Math.abs(cost.savedYuan - 2.89) < 1e-9)
+  assert.ok(Math.abs(cost.remoteYuan - 3.14) < 1e-9)
+  assert.ok(Math.abs(cost.savedYuan - 2.03) < 1e-9)
   assert.ok(Math.abs(cost.totalYuan - cost.localYuan) < 1e-9)
 })
 
 test('estimateRouteCost：localToRemoteModel 精确映射覆盖同名查找', () => {
   const plan = { ...PLAN, localToRemoteModel: { 'Qwen-x': 'deepseek-v4-flash' } }
-  // 映射后按 deepseek-v4-flash 价：miss 1.65 + hit 0.10 + out 2.25 = 4.0
+  // 映射后按 deepseek-v4-flash 价：miss 1.10 + hit 0.04 + out 2.00 = 3.14
   const cost = estimateRouteCost(
     'llama-local/Qwen-x',
     U(1_000_000, 500_000, { cacheReadTokens: 2_000_000, cacheWriteTokens: 100_000 }),
     plan,
   )
-  assert.ok(Math.abs(cost.remoteYuan - 4.0) < 1e-9)
-  assert.ok(Math.abs(cost.savedYuan - (4.0 - cost.localYuan)) < 1e-9)
+  assert.ok(Math.abs(cost.remoteYuan - 3.14) < 1e-9)
+  assert.ok(Math.abs(cost.savedYuan - (3.14 - cost.localYuan)) < 1e-9)
   // 未映射的模型走兜底 flash 价（不再为 0）
   const other = estimateRouteCost('llama-local/other', U(1, 1), plan)
-  assert.ok(Math.abs(other.remoteYuan - 0.000006) < 1e-12) // (1×1.5 + 1×4.5)/1e6
+  assert.ok(Math.abs(other.remoteYuan - 0.000005) < 1e-12) // (1×1 + 1×4)/1e6
 })
 
 test('estimateRouteCost：localToRemoteModel 前缀匹配（最长前缀优先，精确命中优先）', () => {
   const plan = { ...PLAN, localToRemoteModel: { Qwen: 'deepseek-v4-pro', 'Qwen3.8-27B': 'deepseek-v4-flash' } }
   const usage = U(1_000_000, 500_000, { cacheReadTokens: 2_000_000, cacheWriteTokens: 100_000 })
-  // 最长前缀命中：Qwen3.8-27B-UD-IQ4_XS-176K-Text-MTP → flash 价 4.0
+  // 最长前缀命中：Qwen3.8-27B-UD-IQ4_XS-176K-Text-MTP → flash 价 3.14
   const a = estimateRouteCost('llama-local/Qwen3.8-27B-UD-IQ4_XS-176K-Text-MTP', usage, plan)
-  assert.ok(Math.abs(a.remoteYuan - 4.0) < 1e-9)
+  assert.ok(Math.abs(a.remoteYuan - 3.14) < 1e-9)
   // 仅短前缀命中：Qwen2.5-7B-Instruct → pro 价：miss 4.95 + hit 0.30 + out 6.75 = 12.0
   const b = estimateRouteCost('llama-local/Qwen2.5-7B-Instruct', usage, plan)
   assert.ok(Math.abs(b.remoteYuan - 12.0) < 1e-9)
   // 精确命中优先于前缀：加上精确键后按 flash 价
   const plan2 = { ...plan, localToRemoteModel: { ...plan.localToRemoteModel, 'Qwen2.5-7B-Instruct': 'deepseek-v4-flash' } }
   const c = estimateRouteCost('llama-local/Qwen2.5-7B-Instruct', usage, plan2)
-  assert.ok(Math.abs(c.remoteYuan - 4.0) < 1e-9)
+  assert.ok(Math.abs(c.remoteYuan - 3.14) < 1e-9)
 })
 
 test('estimateRouteCost：关闭兜底时未映射本地模型等价远端费用为 0，折算节约为负', () => {
@@ -698,13 +762,13 @@ test('estimateRouteCost：关闭兜底时未映射本地模型等价远端费用
 test('estimateRouteCost：-local 后缀 provider 自动按本地口径计费（新引擎免配置）', () => {
   // strata-local 不在默认 localProviders 显式列表内，但按 -local 后缀归属本地：
   // 电费 = 500000/50 + 1000000/1000 = 11000s = 1.8333kWh × 0.6 = 1.1 元
-  // 远端等价 = 未映射兜底 flash：miss 1.5 + out 2.25 = 3.75；节约 2.65
+  // 远端等价 = 未映射兜底 flash：miss 1 + out 2 = 3.0；节约 1.9
   assert.ok(!PLAN.localProviders.includes('strata-local'))
   const cost = estimateRouteCost('strata-local/qwen3.8-flash-next-iq3_s', U(1_000_000, 500_000), PLAN)
   assert.equal(cost.deepseekYuan, 0)
   assert.ok(Math.abs(cost.localYuan - 1.1) < 1e-9)
-  assert.ok(Math.abs(cost.remoteYuan - 3.75) < 1e-9)
-  assert.ok(Math.abs(cost.savedYuan - 2.65) < 1e-9)
+  assert.ok(Math.abs(cost.remoteYuan - 3.0) < 1e-9)
+  assert.ok(Math.abs(cost.savedYuan - 1.9) < 1e-9)
   assert.ok(Math.abs(cost.totalYuan - cost.localYuan) < 1e-9)
 })
 
@@ -722,7 +786,7 @@ test('estimateRouteCost：自定义后缀生效；deepseekProvider 归属优先�
   // 名为 *-local 的 DeepSeek 官方 provider 仍走价目表口径（先判 deepseekProvider）
   const dsPlan = { ...PLAN, deepseekProvider: 'deepseek-local' }
   const cost = estimateRouteCost('deepseek-local/deepseek-v4-flash', U(1_000_000, 500_000), dsPlan)
-  assert.ok(Math.abs(cost.deepseekYuan - 3.75) < 1e-9)
+  assert.ok(Math.abs(cost.deepseekYuan - 3.0) < 1e-9)
   assert.equal(cost.localYuan, 0)
 })
 
@@ -786,32 +850,32 @@ test('buildReport：费用按路由聚合（total 细分 / byRoute / byDay / byS
     },
   }
   const report = buildReport(state, { now: NOW, recent: [], costPlan: PLAN })
-  // total：deepseek 4.0 + local 2.0（输出 1M ÷ 50 tok/s × 600W × 0.6 元）
-  assert.ok(Math.abs(report.total.cost.deepseekYuan - 4.0) < 1e-9)
+  // total：deepseek 3.14 + local 2.0（输出 1M ÷ 50 tok/s × 600W × 0.6 元）
+  assert.ok(Math.abs(report.total.cost.deepseekYuan - 3.14) < 1e-9)
   assert.ok(Math.abs(report.total.cost.localYuan - 2.0) < 1e-9)
-  assert.ok(Math.abs(report.total.cost.totalYuan - 6.0) < 1e-9)
-  // remoteYuan：deepseek 路由本身 4.0 + 本地等价（Qwen-x 兜底 flash 价 4.5）
-  assert.ok(Math.abs(report.total.cost.remoteYuan - 8.5) < 1e-9)
-  // savedYuan：仅本地路由贡献 = 4.5 - 2.0
-  assert.ok(Math.abs(report.total.cost.savedYuan - 2.5) < 1e-9)
+  assert.ok(Math.abs(report.total.cost.totalYuan - 5.14) < 1e-9)
+  // remoteYuan：deepseek 路由本身 3.14 + 本地等价（Qwen-x 兜底 flash 价 4.0）
+  assert.ok(Math.abs(report.total.cost.remoteYuan - 7.14) < 1e-9)
+  // savedYuan：仅本地路由贡献 = 4.0 - 2.0
+  assert.ok(Math.abs(report.total.cost.savedYuan - 2.0) < 1e-9)
   // byRoute：两行各带 cost 细分
   const ds = report.byRoute.find(r => r.route === 'deepseek-official/deepseek-v4-flash')
-  assert.ok(Math.abs(ds.cost.deepseekYuan - 4.0) < 1e-9)
+  assert.ok(Math.abs(ds.cost.deepseekYuan - 3.14) < 1e-9)
   assert.equal(ds.cost.localYuan, 0)
-  assert.ok(Math.abs(ds.cost.remoteYuan - 4.0) < 1e-9)
+  assert.ok(Math.abs(ds.cost.remoteYuan - 3.14) < 1e-9)
   assert.equal(ds.cost.savedYuan, 0) // 远端路由无节约
   const local = report.byRoute.find(r => r.route === 'llama-local/Qwen-x')
   assert.ok(Math.abs(local.cost.localYuan - 2.0) < 1e-9)
-  assert.ok(Math.abs(local.cost.remoteYuan - 4.5) < 1e-9) // 兜底 flash 输出价
-  assert.ok(Math.abs(local.cost.savedYuan - 2.5) < 1e-9)
+  assert.ok(Math.abs(local.cost.remoteYuan - 4.0) < 1e-9) // 兜底 flash 输出价
+  assert.ok(Math.abs(local.cost.savedYuan - 2.0) < 1e-9)
   // byDay / bySession 行费用
-  assert.ok(Math.abs(report.byDay.find(d => d.day === '2026-08-21').costYuan - 4.0) < 1e-9)
+  assert.ok(Math.abs(report.byDay.find(d => d.day === '2026-08-21').costYuan - 3.14) < 1e-9)
   assert.ok(Math.abs(report.byDay.find(d => d.day === '2026-08-20').costYuan - 2.0) < 1e-9)
-  assert.ok(Math.abs(report.bySession.find(s => s.sessionId === 'session-ds').costYuan - 4.0) < 1e-9)
+  assert.ok(Math.abs(report.bySession.find(s => s.sessionId === 'session-ds').costYuan - 3.14) < 1e-9)
   assert.ok(Math.abs(report.bySession.find(s => s.sessionId === 'session-local').costYuan - 2.0) < 1e-9)
   // days 窗口：只含今日 → 费用只剩 deepseek
   const windowed = buildReport(state, { now: NOW, days: 1, recent: [], costPlan: PLAN })
-  assert.ok(Math.abs(windowed.total.cost.totalYuan - 4.0) < 1e-9)
+  assert.ok(Math.abs(windowed.total.cost.totalYuan - 3.14) < 1e-9)
   assert.equal(windowed.byRoute.length, 1)
 })
 
@@ -848,25 +912,25 @@ test('buildReport：本地电费不超过窗口满载上限（按比例分摊）
   // 折算合计 220 元 → clamp 到 8.64 元
   assert.ok(Math.abs(report.total.cost.localYuan - 8.64) < 1e-9)
   assert.equal(report.total.cost.deepseekYuan, 0)
-  // 等价远端费用不受上限影响（token 线性）：heavy 450 + light 45 = 495
-  assert.ok(Math.abs(report.total.cost.remoteYuan - 495) < 1e-9)
+  // 等价远端费用不受上限影响（token 线性）：heavy 400 + light 40 = 440
+  assert.ok(Math.abs(report.total.cost.remoteYuan - 440) < 1e-9)
   // 折算节约 = 远端等价 - clamp 后电费
-  assert.ok(Math.abs(report.total.cost.savedYuan - 486.36) < 1e-9)
+  assert.ok(Math.abs(report.total.cost.savedYuan - 431.36) < 1e-9)
   // 按比例分摊：heavy 占 200/220，light 占 20/220
   const heavy = report.byRoute.find(r => r.route === 'llama-local/Qwen-x')
   const light = report.byRoute.find(r => r.route === 'llama-local/Qwen-y')
   assert.ok(Math.abs(heavy.cost.localYuan - 8.64 * 200 / 220) < 1e-9)
   assert.ok(Math.abs(light.cost.localYuan - 8.64 * 20 / 220) < 1e-9)
   // 分摊后各行折算节约 = 各自远端等价 − 分摊后电费
-  assert.ok(Math.abs(heavy.cost.savedYuan - (450 - 8.64 * 200 / 220)) < 1e-9)
-  assert.ok(Math.abs(light.cost.savedYuan - (45 - 8.64 * 20 / 220)) < 1e-9)
+  assert.ok(Math.abs(heavy.cost.savedYuan - (400 - 8.64 * 200 / 220)) < 1e-9)
+  assert.ok(Math.abs(light.cost.savedYuan - (40 - 8.64 * 20 / 220)) < 1e-9)
   // 行级（byDay/bySession）与总量一致
   assert.ok(Math.abs(report.byDay[0].costYuan - 8.64) < 1e-9)
   assert.ok(Math.abs(report.bySession[0].costYuan + report.bySession[1].costYuan - 8.64) < 1e-9)
   // 全部历史窗口不设上限（无窗口天数）
   const full = buildReport(state, { now: NOW, recent: [], costPlan: PLAN })
   assert.ok(Math.abs(full.total.cost.localYuan - 220) < 1e-9)
-  assert.ok(Math.abs(full.total.cost.savedYuan - 275) < 1e-9) // 495 - 220
+  assert.ok(Math.abs(full.total.cost.savedYuan - 220) < 1e-9) // 440 - 220
 })
 
 test('renderReport：含估算费用行', () => {
@@ -889,6 +953,7 @@ function mkEntry(over = {}) {
     totals: U(0, 0),
     lastActivity: 0,
     byDay: {},
+    byHour: {},
     ...over,
   }
 }
@@ -899,6 +964,7 @@ const ENTRY_A = mkEntry({
   totals: U(10, 5, { cacheReadTokens: 3 }),
   lastActivity: DAY_A,
   byDay: { '2026-08-20': { requests: 2, usage: U(10, 5, { cacheReadTokens: 3 }), byRoute: { 'p1/m1': { requests: 2, usage: U(10, 5, { cacheReadTokens: 3 }) } } } },
+  byHour: { '2026-08-20T10': { requests: 2, usage: U(10, 5, { cacheReadTokens: 3 }) } },
   title: '历史会话 A',
   cwd: '/proj/a',
   agentPreset: 'standard',
@@ -1013,4 +1079,108 @@ test('buildReport：合并视图（热层+归档）下按日/总量与"旧全量
   assert.deepEqual(r1.total, r2.total)
   assert.equal(r1.trackedSessionCount, 2)
   assert.deepEqual(r1.bySession.map(s => s.sessionId).sort(), ['session-b', 'session-hot'])
+})
+
+// ---------- 卡顿修复：归档单遍扫描 / 压实阈值 / 标题回填判据 / 异步写盘 ----------
+
+test('scanArchiveText：单遍扫描与 loadArchiveText+countArchiveDuplicates 组合一致（last-wins + 重复行）', () => {
+  const text = [
+    encodeArchiveLine('session-a', ENTRY_A, 1),
+    encodeArchiveLine('session-a', ENTRY_B, 2),
+    'not-json',
+    encodeArchiveLine('session-b', ENTRY_B, 3),
+    encodeArchiveLine('session-b', ENTRY_A, 4),
+    '',
+  ].join('\n')
+  const scan = scanArchiveText(text)
+  assert.equal(scan.lines, 4)
+  assert.equal(scan.duplicateLines, 2)
+  assert.equal(scan.map.size, 2)
+  assert.deepEqual(scan.map.get('session-a'), ENTRY_B) // last-wins
+  assert.deepEqual(scan.map.get('session-b'), ENTRY_A)
+  const manual = countArchiveDuplicates(text)
+  assert.deepEqual(
+    { lines: manual.lines, duplicateLines: manual.duplicateLines },
+    { lines: scan.lines, duplicateLines: scan.duplicateLines },
+  )
+})
+
+test('readArchiveFile：单遍扫描结果与逐函数组合一致（缺文件按空处理）', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ts-arch-'))
+  try {
+    const file = archiveFilePath(dir)
+    appendArchiveLine(file, 'session-a', ENTRY_A, 1)
+    appendArchiveLine(file, 'session-a', ENTRY_B, 2)
+    appendArchiveLine(file, 'session-b', ENTRY_B, 3)
+    const read = readArchiveFile(file)
+    assert.equal(read.lines, 3)
+    assert.equal(read.duplicateLines, 1)
+    assert.deepEqual(read.map.get('session-a'), ENTRY_B)
+    const missing = readArchiveFile(join(dir, 'nope.jsonl'))
+    assert.deepEqual({ lines: missing.lines, duplicateLines: missing.duplicateLines }, { lines: 0, duplicateLines: 0 })
+    assert.equal(missing.map.size, 0)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('shouldCompactArchive：重复行 ≥16 或占比 >20% 触发；小归档不误伤', () => {
+  assert.equal(shouldCompactArchive(0, 0), false)
+  assert.equal(shouldCompactArchive(100, 0), false)
+  assert.equal(shouldCompactArchive(100, 15), false) // 15 < 16 且 15% ≤ 20%
+  assert.equal(shouldCompactArchive(16, 16), true)
+  assert.equal(shouldCompactArchive(100, 21), true) // 21% > 20%
+  assert.equal(shouldCompactArchive(10, 3), true) // 30% > 20%
+})
+
+test('selectTitleBackfillTargets：跳过有标题/已解析会话；分批取 createdAt 最旧优先', () => {
+  const sessions = {
+    'session-titled': mkEntry({ createdAt: 1, title: '有标题' }),
+    'session-new': mkEntry({ createdAt: 20 }),
+    'session-old': mkEntry({ createdAt: 10 }),
+    'session-mid': mkEntry({ createdAt: 15 }),
+  }
+  // limit=0：不限流，保持插入序
+  assert.deepEqual(
+    selectTitleBackfillTargets(sessions, new Set(), 0),
+    ['session-new', 'session-old', 'session-mid'],
+  )
+  // 已解析（含负哨兵）的 id 不再入选
+  assert.deepEqual(
+    selectTitleBackfillTargets(sessions, new Set(['session-old']), 0),
+    ['session-new', 'session-mid'],
+  )
+  // 限流：createdAt 升序取前 2（旧会话优先，标题更可能已稳定落盘）
+  assert.deepEqual(
+    selectTitleBackfillTargets(sessions, new Set(), 2),
+    ['session-old', 'session-mid'],
+  )
+})
+
+test('shouldRunTitleBackfill：轮间最小间隔门槛（首轮不受限）', () => {
+  assert.equal(shouldRunTitleBackfill(0, 1_000, 30_000), true)
+  assert.equal(shouldRunTitleBackfill(1_000, 2_000, 30_000), false)
+  assert.equal(shouldRunTitleBackfill(1_000, 31_000, 30_000), true)
+})
+
+test('NO_TITLE_SENTINEL：无标题会话的负结果哨兵为空串', () => {
+  assert.equal(NO_TITLE_SENTINEL, '')
+})
+
+test('saveStateAsync：异步写与 saveState 形态一致，目录自动创建、无临时文件残留', async () => {
+  const nested = join(mkdtempSync(join(tmpdir(), 'ts-state-')), 'sub', 'dir')
+  try {
+    const file = stateFilePath(nested)
+    const state = { version: 1, sessions: { 'session-a': ENTRY_A } }
+    await saveStateAsync(file, state)
+    assert.deepEqual(loadState(file).sessions['session-a'], ENTRY_A)
+    // 与同步写等值（同一 stringify 快照）
+    const syncFile = join(nested, 'sync.json')
+    saveState(syncFile, state)
+    assert.deepEqual(loadState(syncFile), loadState(file))
+    // 目录里只留正式文件（tmp 已改名）
+    assert.deepEqual(readdirSync(nested).sort(), ['sync.json', 'token-stats.json'])
+  } finally {
+    rmSync(nested, { recursive: true, force: true })
+  }
 })

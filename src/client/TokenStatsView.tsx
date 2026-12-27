@@ -105,7 +105,7 @@ function buildChartBars(report: Report, byHour: HourRow[] | null, windowDays: Wi
         value: h.totalTokens,
         detail: `${h.hour}:00  调用 ${h.requests}  输入 ${fmtTokens(h.usage.inputTokens + h.usage.cacheReadTokens + h.usage.cacheWriteTokens)}  输出 ${fmtTokens(h.usage.outputTokens)}`,
       })),
-      suffix: '（按小时）',
+      suffix: '（今日按小时）',
     }
   }
   const days = report.byDay as DayRow[]
